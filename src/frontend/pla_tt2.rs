@@ -514,5 +514,21 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
         }
     }
 
+    for bname in bidir_pad_sigs.keys() {
+        if !ir.outputs.iter().any(|o| o.name == *bname) {
+            return Err(format!(
+                "orphaned .PIN/.IO feedback '{bname}' has no matching output in .ob"
+            ));
+        }
+    }
+    for out in &ir.outputs {
+        if ir.inputs.iter().any(|(in_name, _)| in_name == &out.name) {
+            return Err(format!(
+                "signal '{}' cannot be both an input and an output",
+                out.name
+            ));
+        }
+    }
+
     Ok(ir)
 }

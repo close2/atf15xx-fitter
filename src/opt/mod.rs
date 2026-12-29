@@ -1229,7 +1229,9 @@ pub fn optimize_ir_with_init(
             )?;
         }
         if let Some(ref ar) = reg.ar.clone() {
-            if ar.cubes.len() > 1 {
+            if ar.is_zero() {
+                reg.ar = None;
+            } else if ar.cubes.len() > 1 {
                 reg.ar = Some(alloc_helper(
                     &mut ir.signals,
                     &mut ir.signal_by_name,
@@ -1240,7 +1242,9 @@ pub fn optimize_ir_with_init(
             }
         }
         if let Some(ref ap) = reg.ap.clone() {
-            if ap.cubes.len() > 1 {
+            if ap.is_zero() {
+                reg.ap = None;
+            } else if ap.cubes.len() > 1 {
                 reg.ap = Some(alloc_helper(
                     &mut ir.signals,
                     &mut ir.signal_by_name,
@@ -1357,6 +1361,9 @@ pub fn optimize_ir_with_init(
                 let mut selected_count = 1usize;
 
                 loop {
+                    if selected_count >= 20 {
+                        break;
+                    }
                     let mut best: Option<(u32, usize)> = None;
                     for (j, c) in sop.cubes.iter().enumerate() {
                         if selected[j] {

@@ -532,8 +532,7 @@ pub fn fit_design(
 
     for (oidx, out) in ir.outputs.iter().enumerate() {
         let out_name = &out.name;
-        let is_undriven_inout = out.direct_reg.is_none()
-            && out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+        let is_undriven_inout = out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false);
         if options.preassign != PreassignMode::Ignore {
             if let Some(&pin) = ir.pin_constraints.get(out_name) {
                 let pad = db.pin_to_pad(&package, pin).ok_or_else(|| {
@@ -1232,7 +1231,6 @@ pub fn fit_design(
             if u.can_donate_pt1() {
                 blk_flb_sup[b_idx] += 1;
             }
-            let mut m = u.uim_signal_mask();
             let uses_fast_pad = u
                 .fast_input_pad
                 .as_ref()
@@ -1240,9 +1238,7 @@ pub fn fit_design(
                 .unwrap_or(false)
                 && u.primary_reg_idx.is_some()
                 && u.copacked_reg.is_none();
-            if uses_fast_pad {
-                m &= !u.cone.used_vars_mask();
-            }
+            let mut m = u.uim_signal_mask_with_fast_pad(uses_fast_pad);
             while let Some(s) = m.pop_first() {
                 if let Some(ref src) = sig_srcs[s] {
                     if let SignalSource::MacrocellFb(prod_mc) = src {

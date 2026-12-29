@@ -190,8 +190,7 @@ pub fn verify_fitted_bitstream(
 
     // Verify per-output electrical options and active macrocell low_power option
     for out in &ir.outputs {
-        let is_undriven_inout = out.direct_reg.is_none()
-            && out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+        let is_undriven_inout = out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false);
         if is_undriven_inout {
             continue;
         }

@@ -1382,3 +1382,110 @@ fn fast_slew_override_beats_slow_default_and_mc1_non_gclk_ce_folds_cleanly() {
     assert_eq!(decoded.macrocells[y_mc].opts["slew_rate"], "slow");
 }
 
+#[test]
+fn multibit_logic_ops_tribuf_disabled_direct_reg_and_validation() {
+    use atf15xx_fitter::bitstream::svf::generate_svf;
+    use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    // 1. Multi-bit $logic_not / $logic_and / $logic_or / $tribuf must NOT truncate to bit 0
+    let json = r#"{
+      "modules": {
+        "logic_mb": {
+          "attributes": { "top": "00000000000000000000000000000001" },
+          "ports": {
+            "a":   { "direction": "input",  "bits": [2, 3] },
+            "b":   { "direction": "input",  "bits": [4, 5] },
+            "en":  { "direction": "input",  "bits": [6] },
+            "yn":  { "direction": "output", "bits": [10] },
+            "ya":  { "direction": "output", "bits": [11] },
+            "yo":  { "direction": "output", "bits": [12] },
+            "tri": { "direction": "output", "bits": [13, 14] }
+          },
+          "cells": {
+            "lnot": { "type": "$logic_not", "connections": { "A": [2, 3], "Y": [10] } },
+            "land": { "type": "$logic_and", "connections": { "A": [2, 3], "B": [4, 5], "Y": [11] } },
+            "lor":  { "type": "$logic_or",  "connections": { "A": [2, 3], "B": [4, 5], "Y": [12] } },
+            "tb":   { "type": "$tribuf",    "connections": { "A": [2, 3], "EN": [6], "Y": [13, 14] } }
+          }
+        }
+      }
+    }"#;
+    let ir = parse_yosys_json(json, None).expect("multi-bit logic ops & $tribuf should parse");
+    // Verify yn = ~(a[0] | a[1]) depends on BOTH bit 0 and bit 1
+    let yn_out = ir.outputs.iter().find(|o| o.name == "yn").unwrap();
+    let a0 = ir.signal_by_name["a[0]"];
+    let a1 = ir.signal_by_name["a[1]"];
+    assert!(yn_out.data.used_vars_mask().contains(a0));
+    assert!(yn_out.data.used_vars_mask().contains(a1));
+    let ya_out = ir.outputs.iter().find(|o| o.name == "ya").unwrap();
+    assert_eq!(ya_out.data.used_vars_mask().count_ones(), 4);
+    let tri1 = ir.outputs.iter().find(|o| o.name == "tri[1]").unwrap();
+    assert!(tri1.data.used_vars_mask().contains(a1));
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("multi-bit logic ops & $tribuf should compile and verify");
+
+    // Reject multi-bit input on 1-bit $and, invalid seq polarity chars, and invalid SDFF chars
+    let bad_and = r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2,3]},"b":{"direction":"input","bits":[4]},"y":{"direction":"output","bits":[5]}},"cells":{"g":{"type":"$and","connections":{"A":[2,3],"B":[4],"Y":[5]}}}}}}"#;
+    assert!(parse_yosys_json(bad_and, None).is_err());
+    let bad_dff = r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]}},"cells":{"f":{"type":"$_DFF_X_","connections":{"C":[2],"D":[3],"Q":[4]}}}}}}"#;
+    assert!(parse_yosys_json(bad_dff, None).is_err());
+    let bad_sdff = r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"r":{"direction":"input","bits":[4]},"q":{"direction":"output","bits":[5]}},"cells":{"f":{"type":"$_SDFF_PX0_","connections":{"C":[2],"D":[3],"R":[4],"Q":[5]}}}}}}"#;
+    assert!(parse_yosys_json(bad_sdff, None).is_err());
+
+    // 2. Disabled direct-register output (`oe == 0`, `direct_reg == Some(0)`) keeps its pin & verifies cleanly
+    let mut ir2 = CpldIr::new("disabled_direct_reg");
+    let clk = ir2.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let d = ir2.intern_signal("d", SignalKind::InputPad).unwrap();
+    ir2.inputs.push(("clk".to_string(), clk));
+    ir2.inputs.push(("d".to_string(), d));
+    let q = ir2.intern_signal("q", SignalKind::Register).unwrap();
+    ir2.registers.push(IrRegister {
+        signal: q,
+        kind: StorageKind::Dff,
+        data: Sop::var(d, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir2.outputs.push(IrOutput {
+        name: "q_act".to_string(),
+        data: Sop::var(q, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir2.outputs.push(IrOutput {
+        name: "q_off".to_string(),
+        data: Sop::var(q, true),
+        direct_reg: Some(0),
+        oe: Some(Sop::zero()),
+        bidir_feedback_sig: None,
+        open_drain: true,
+        fast_slew: false,
+    });
+    ir2.pin_constraints.insert("q_off".to_string(), 6);
+    let res2 = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir2, &FitterOptions::default())
+        .expect("disabled direct-reg output must keep pin constraint and verify");
+    assert_eq!(res2.fit.output_pads.get("q_off").map(|s| s.as_str()), Some("M3"));
+
+    // 3. PLA orphaned .PIN and input/output collision rejections
+    assert!(parse_pla_tt2(".i 1\n.o 1\n.ilb foo.PIN\n.ob bar\n1 1\n.e\n", "orph").is_err());
+    assert!(parse_pla_tt2(".i 1\n.o 1\n.ilb a\n.ob a.OE\n1 1\n.e\n", "coll").is_err());
+
+    // 4. SVF header comment CR sanitization
+    let svf = generate_svf(DeviceFamily::Atf1502As, &res2.fit.fuses, "ok\rbad\x00line\nnext")
+        .expect("svf generation");
+    for line in svf.lines() {
+        assert!(!line.contains('\r'));
+        assert!(!line.contains('\x00'));
+    }
+    assert!(svf.contains("// ok\n// badline\n// next\n"));
+}
+

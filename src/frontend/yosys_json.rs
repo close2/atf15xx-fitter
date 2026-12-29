@@ -93,12 +93,30 @@ fn decode_param_u64(v: &serde_json::Value) -> u64 {
 }
 
 fn conn_bit(cname: &str, cell: &YosysCell, port: &str) -> Result<BitRef, String> {
-    let v = cell
+    let arr = cell
         .connections
         .get(port)
-        .and_then(|arr| arr.first())
         .ok_or_else(|| format!("cell '{cname}' ({}) missing port '{port}'", cell.cell_type))?;
-    parse_bit(v)
+    if arr.len() != 1 {
+        return Err(format!(
+            "cell '{cname}' ({}) port '{port}' expected width 1, got {}",
+            cell.cell_type,
+            arr.len()
+        ));
+    }
+    parse_bit(&arr[0])
+}
+
+fn conn_bits(cname: &str, cell: &YosysCell, port: &str) -> Result<Vec<BitRef>, String> {
+    let arr = cell
+        .connections
+        .get(port)
+        .ok_or_else(|| format!("cell '{cname}' ({}) missing port '{port}'", cell.cell_type))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(parse_bit(v)?);
+    }
+    Ok(out)
 }
 
 fn param_u64(cname: &str, cell: &YosysCell, param: &str) -> Result<u64, String> {
@@ -113,8 +131,10 @@ fn extract_pin_attr(attrs: &BTreeMap<String, serde_json::Value>) -> Option<u16> 
     for key in ["PIN", "pin", "LOC", "loc", "chip_pin", "CHIP_PIN"] {
         if let Some(val) = attrs.get(key) {
             if let Some(n) = val.as_u64() {
-                if n > 0 {
-                    return Some(n as u16);
+                if let Ok(p) = u16::try_from(n) {
+                    if p > 0 {
+                        return Some(p);
+                    }
                 }
             } else if let Some(s) = val.as_str() {
                 let trimmed = s.trim();
@@ -159,13 +179,29 @@ struct SeqSpec {
     sr_pos: (bool, bool),
 }
 
+fn parse_pol(c: char) -> Option<bool> {
+    match c {
+        'P' => Some(true),
+        'N' => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_rst_val(c: char) -> Option<bool> {
+    match c {
+        '1' => Some(true),
+        '0' => Some(false),
+        _ => None,
+    }
+}
+
 fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
     if let Some(rest) = cell_type.strip_prefix("$_DFF_") {
         let chars: Vec<char> = rest.trim_end_matches('_').chars().collect();
         match chars.as_slice() {
             [c] => Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: false,
                 ce_pos: true,
                 has_ar: false,
@@ -176,12 +212,12 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
             }),
             [c, r, v] => Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: false,
                 ce_pos: true,
                 has_ar: true,
-                ar_pos: *r == 'P',
-                ar_val: Some(*v == '1'),
+                ar_pos: parse_pol(*r)?,
+                ar_val: Some(parse_rst_val(*v)?),
                 has_sr: false,
                 sr_pos: (true, true),
             }),
@@ -192,9 +228,9 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
         match chars.as_slice() {
             [c, e] => Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: true,
-                ce_pos: *e == 'P',
+                ce_pos: parse_pol(*e)?,
                 has_ar: false,
                 ar_pos: true,
                 ar_val: None,
@@ -203,12 +239,12 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
             }),
             [c, r, v, e] => Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: true,
-                ce_pos: *e == 'P',
+                ce_pos: parse_pol(*e)?,
                 has_ar: true,
-                ar_pos: *r == 'P',
-                ar_val: Some(*v == '1'),
+                ar_pos: parse_pol(*r)?,
+                ar_val: Some(parse_rst_val(*v)?),
                 has_sr: false,
                 sr_pos: (true, true),
             }),
@@ -219,14 +255,14 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
         if let [c, s, r] = chars.as_slice() {
             Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: false,
                 ce_pos: true,
                 has_ar: false,
                 ar_pos: true,
                 ar_val: None,
                 has_sr: true,
-                sr_pos: (*s == 'P', *r == 'P'),
+                sr_pos: (parse_pol(*s)?, parse_pol(*r)?),
             })
         } else {
             None
@@ -236,14 +272,14 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
         if let [c, s, r, e] = chars.as_slice() {
             Some(SeqSpec {
                 kind: StorageKind::Dff,
-                clk_pos: *c == 'P',
+                clk_pos: parse_pol(*c)?,
                 has_ce: true,
-                ce_pos: *e == 'P',
+                ce_pos: parse_pol(*e)?,
                 has_ar: false,
                 ar_pos: true,
                 ar_val: None,
                 has_sr: true,
-                sr_pos: (*s == 'P', *r == 'P'),
+                sr_pos: (parse_pol(*s)?, parse_pol(*r)?),
             })
         } else {
             None
@@ -253,7 +289,7 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
         match chars.as_slice() {
             [e] => Some(SeqSpec {
                 kind: StorageKind::Latch,
-                clk_pos: *e == 'P',
+                clk_pos: parse_pol(*e)?,
                 has_ce: false,
                 ce_pos: true,
                 has_ar: false,
@@ -264,12 +300,12 @@ fn classify_seq_cell(cell_type: &str) -> Option<SeqSpec> {
             }),
             [e, r, v] => Some(SeqSpec {
                 kind: StorageKind::Latch,
-                clk_pos: *e == 'P',
+                clk_pos: parse_pol(*e)?,
                 has_ce: false,
                 ce_pos: true,
                 has_ar: true,
-                ar_pos: *r == 'P',
-                ar_val: Some(*v == '1'),
+                ar_pos: parse_pol(*r)?,
+                ar_val: Some(parse_rst_val(*v)?),
                 has_sr: false,
                 sr_pos: (true, true),
             }),
@@ -467,16 +503,26 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             net_to_leaf_sig.insert(q_nid, sig_id);
             s_dff_cells.push((sig_id, q_nid, cname.as_str(), cell));
         } else if cell.cell_type == "$_TBUF_" || cell.cell_type == "$tribuf" {
-            let y_bit = conn_bit(cname, cell, "Y")?;
-            if let BitRef::Net(y_nid) = y_bit {
-                let a_bit = conn_bit(cname, cell, "A")?;
-                let e_key = if cell.connections.contains_key("E") {
-                    "E"
-                } else {
-                    "EN"
-                };
-                let e_bit = conn_bit(cname, cell, e_key)?;
-                tbuf_drivers.entry(y_nid).or_default().push((a_bit, e_bit));
+            let y_bits = conn_bits(cname, cell, "Y")?;
+            let a_bits = conn_bits(cname, cell, "A")?;
+            if y_bits.is_empty() || a_bits.len() != y_bits.len() {
+                return Err(format!(
+                    "tri-state cell '{cname}' ({}) port width mismatch (A={}, Y={})",
+                    cell.cell_type,
+                    a_bits.len(),
+                    y_bits.len()
+                ));
+            }
+            let e_key = if cell.connections.contains_key("E") {
+                "E"
+            } else {
+                "EN"
+            };
+            let e_bit = conn_bit(cname, cell, e_key)?;
+            for (y_bit, a_bit) in y_bits.into_iter().zip(a_bits.into_iter()) {
+                if let BitRef::Net(y_nid) = y_bit {
+                    tbuf_drivers.entry(y_nid).or_default().push((a_bit, e_bit));
+                }
             }
         } else {
             let y_conn = cell.connections.get("Y").or_else(|| cell.connections.get("Q"));
@@ -564,12 +610,15 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
 
         fn cell_input_bits(cname: &str, cell: &YosysCell) -> Result<Vec<BitRef>, String> {
             match cell.cell_type.as_str() {
-                "$_BUF_" | "$pos" | "$_NOT_" | "$not" | "$logic_not" => {
-                    Ok(vec![conn_bit(cname, cell, "A")?])
+                "$_BUF_" | "$pos" | "$_NOT_" | "$not" => Ok(vec![conn_bit(cname, cell, "A")?]),
+                "$logic_not" => conn_bits(cname, cell, "A"),
+                "$logic_and" | "$logic_or" => {
+                    let mut out = conn_bits(cname, cell, "A")?;
+                    out.extend(conn_bits(cname, cell, "B")?);
+                    Ok(out)
                 }
-                "$_AND_" | "$and" | "$logic_and" | "$_NAND_" | "$_OR_" | "$or" | "$logic_or"
-                | "$_NOR_" | "$_ANDNOT_" | "$_ORNOT_" | "$_XOR_" | "$xor" | "$_XNOR_"
-                | "$xnor" => Ok(vec![
+                "$_AND_" | "$and" | "$_NAND_" | "$_OR_" | "$or" | "$_NOR_" | "$_ANDNOT_"
+                | "$_ORNOT_" | "$_XOR_" | "$xor" | "$_XNOR_" | "$xnor" => Ok(vec![
                     conn_bit(cname, cell, "A")?,
                     conn_bit(cname, cell, "B")?,
                 ]),
@@ -681,15 +730,32 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                     let &(cname, cell) = self.comb_drivers.get(&nid).ok_or_else(|| {
                         format!("internal error: missing driver for net #{nid}")
                     })?;
+                    let eval_or_reduce =
+                        |memo: &BTreeMap<u64, Sop>, bits: &[BitRef]| -> Result<Sop, String> {
+                            let mut acc = Sop::zero();
+                            for &b in bits {
+                                acc = or_sop(&acc, &resolve(memo, b)?);
+                            }
+                            Ok(acc)
+                        };
                     let raw_sop = match cell.cell_type.as_str() {
                         "$_BUF_" | "$pos" => resolve(&self.memo, conn_bit(cname, cell, "A")?)?,
-                        "$_NOT_" | "$not" | "$logic_not" => {
+                        "$_NOT_" | "$not" => {
                             let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
                             try_complement_sop(&a)?
                         }
-                        "$_AND_" | "$and" | "$logic_and" => {
+                        "$logic_not" => {
+                            let a = eval_or_reduce(&self.memo, &conn_bits(cname, cell, "A")?)?;
+                            try_complement_sop(&a)?
+                        }
+                        "$_AND_" | "$and" => {
                             let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
                             let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_and_sop(&a, &b)?
+                        }
+                        "$logic_and" => {
+                            let a = eval_or_reduce(&self.memo, &conn_bits(cname, cell, "A")?)?;
+                            let b = eval_or_reduce(&self.memo, &conn_bits(cname, cell, "B")?)?;
                             try_and_sop(&a, &b)?
                         }
                         "$_NAND_" => {
@@ -697,9 +763,14 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                             let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
                             try_complement_sop(&try_and_sop(&a, &b)?)?
                         }
-                        "$_OR_" | "$or" | "$logic_or" => {
+                        "$_OR_" | "$or" => {
                             let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
                             let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            or_sop(&a, &b)
+                        }
+                        "$logic_or" => {
+                            let a = eval_or_reduce(&self.memo, &conn_bits(cname, cell, "A")?)?;
+                            let b = eval_or_reduce(&self.memo, &conn_bits(cname, cell, "B")?)?;
                             or_sop(&a, &b)
                         }
                         "$_NOR_" => {
@@ -957,10 +1028,17 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             if chars.len() < 3 {
                 return Err(format!("unrecognized SDFF variant '{}'", cell.cell_type));
             }
-            let clk_pos = chars[0] == 'P';
-            let rst_pos = chars[1] == 'P';
-            let rst_val = chars[2] == '1';
-            let ce_pos = chars.get(3).map(|&c| c == 'P').unwrap_or(true);
+            let clk_pos = parse_pol(chars[0])
+                .ok_or_else(|| format!("unrecognized SDFF variant '{}'", cell.cell_type))?;
+            let rst_pos = parse_pol(chars[1])
+                .ok_or_else(|| format!("unrecognized SDFF variant '{}'", cell.cell_type))?;
+            let rst_val = parse_rst_val(chars[2])
+                .ok_or_else(|| format!("unrecognized SDFF variant '{}'", cell.cell_type))?;
+            let ce_pos = match chars.get(3) {
+                Some(&c) => parse_pol(c)
+                    .ok_or_else(|| format!("unrecognized SDFF variant '{}'", cell.cell_type))?,
+                None => true,
+            };
             let ce_before_rst = cell.cell_type.starts_with("$_SDFFCE_");
 
             let raw_d = builder.eval_bit(conn_bit(cname, cell, "D")?)?;

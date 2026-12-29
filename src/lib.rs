@@ -97,12 +97,16 @@ pub fn compile_design(
             let mut cand_ir = area_baseline_ir.clone();
             if pct > 0 {
                 let target_mcs = (db.macrocells.len() * pct) / 100;
-                crate::opt::flatten_critical_paths_for_speed_with_init(
+                if crate::opt::flatten_critical_paths_for_speed_with_init(
                     &mut cand_ir,
                     target_mcs,
                     &locked_caps,
                     options.power_up_reset,
-                )?;
+                )
+                .is_err()
+                {
+                    continue;
+                }
             }
             if let Ok(res) = fit_design(db, &resolved_pkg, &mut cand_ir, options) {
                 ir = cand_ir;

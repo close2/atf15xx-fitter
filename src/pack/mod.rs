@@ -315,9 +315,17 @@ impl PackedUnit {
 
     /// Mask of all `CpldIr` signal IDs read through the UIM by this unit (including control fallbacks).
     pub fn uim_signal_mask(&self) -> VarMask {
-        // Always include cone variables; `pnr` excludes them only when the unit is placed
-        // on the exact pad named by `fast_input_pad`.
-        let mut mask = self.cone.used_vars_mask();
+        self.uim_signal_mask_with_fast_pad(false)
+    }
+
+    /// Mask of all `CpldIr` signal IDs read through the UIM by this unit; when `fast_pad_active`
+    /// is true, omits `self.cone` variables before OR-ing in control terms.
+    pub fn uim_signal_mask_with_fast_pad(&self, fast_pad_active: bool) -> VarMask {
+        let mut mask = if fast_pad_active {
+            VarMask::ZERO
+        } else {
+            self.cone.used_vars_mask()
+        };
         if let Some(c) = self.ce_cube {
             mask |= c.used_vars_mask();
         }
@@ -662,7 +670,7 @@ pub fn pack_design(
         let oe = classify_oe(ir, &out.oe)?;
 
         // Purely undriven inout port (`oe == Disabled`) needs no macrocell logic at all—just pad assignment!
-        if matches!(oe, OeSource::Disabled) && out.direct_reg.is_none() {
+        if matches!(oe, OeSource::Disabled) {
             let uid = units.len();
             units.push(PackedUnit {
                 id: uid,

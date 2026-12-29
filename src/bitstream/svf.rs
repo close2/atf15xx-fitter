@@ -165,8 +165,14 @@ pub fn generate_svf(family: DeviceFamily, fuses: &[u8], comment: &str) -> Result
     let rows = jed_to_svf_rows(family, fuses)?;
     let mut out = String::with_capacity(rows.len() * 240 + 512);
 
-    for line in comment.lines() {
-        let _ = writeln!(out, "// {line}");
+    for line in comment.split(['\n', '\r']) {
+        let clean: String = line
+            .chars()
+            .filter(|&c| c.is_ascii() && c >= '\x20' && c != '\x7f')
+            .collect();
+        if !clean.is_empty() {
+            let _ = writeln!(out, "// {clean}");
+        }
     }
     out.push_str(
         "TRST ABSENT;\n\
