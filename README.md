@@ -41,6 +41,21 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 | `cnt64_ar_ce` (64-bit counter w/ AR & CE) | `PLCC84` | `FAIL` (874 ms) | `FAIL` (824 ms) | **`68 MC / 131 PT / 127 UIM`** (1361 ms) |
 | `shift_alu48` (48-bit shift/counter + `|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (820 ms) | **`54 MC / 196 PT / 121 UIM`** (2762 ms) |
 
+### Speed Optimization Mode (`--optimize-speed` / `-O speed`)
+
+Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) at the `-10` speed grade. In speed mode, `atf15xx-fitter` spends spare macrocells to flatten multi-level critical paths (`t_lad + t_rd = 6.8 ns` per extra buried feedback hop) into single-level SOPs and replaces slower `3.5 ns` Foldback NANDs (`t_sexp`) with fast `1.0 ns` parallel cascade donors (`t_pexp`).
+
+| Design | Device | `-O area` (default) | `-O speed` (`--optimize-speed`) | Delta |
+| --- | --- | --- | --- | --- |
+| `alu4_74181` (8-mode 4-bit ALU) | `ATF1502AS` | `22 MC / 2 FLB / 6 CAS`, `tPD = 49.5 ns` | **`24 MC / 0 FLB / 11 CAS`, `tPD = 33.4 ns`** | **`-16.1 ns (-32.5%)` tPD**, `+2 MC` |
+| `foldback_mux_dec` (guarded 8-way decoder) | `ATF1502AS` | `2 MC / 1 FLB / 1 CAS`, `tPD = 14.5 ns` | **`2 MC / 0 FLB / 1 CAS`, `tPD = 11.0 ns`** | **`-3.5 ns (-24.1%)` tPD**, `+0 MC` |
+| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `ATF1508AS` | `80 MC / 10 FLB / 8 CAS`, `Fmax = 37.2 MHz` | **`86 MC / 0 FLB / 14 CAS`, `Fmax = 41.0 MHz`** | **`+3.8 MHz (+10.2%)` Fmax**, `+6 MC` |
+| `spi_master` (8-bit SPI + divider + FSM) | `ATF1502AS` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 113.6 MHz` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 113.6 MHz` | Already optimal |
+| `uart_tx_8n1` (8N1 UART TX + prescaler) | `ATF1502AS` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 113.6 MHz` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 113.6 MHz` | Already optimal |
+| `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `ATF1502AS` | `3 MC / 0 FLB / 1 CAS`, `tPD = 17.8 ns` | `3 MC / 0 FLB / 1 CAS`, `tPD = 17.8 ns` | Already optimal |
+| `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `ATF1508AS` | `80 MC / 0 FLB / 4 CAS`, `tPD = 17.8 ns`, `Fmax = 60.2 MHz` | `80 MC / 0 FLB / 4 CAS`, `tPD = 17.8 ns`, `Fmax = 60.2 MHz` | Already optimal |
+| `shift_alu48` (48-bit shift/counter + `|q`) | `ATF1508AS` | `54 MC / 0 FLB / 0 CAS`, `tPD = 30.4 ns`, `Fmax = 34.2 MHz` | `54 MC / 0 FLB / 0 CAS`, `tPD = 30.4 ns`, `Fmax = 34.2 MHz` | Already optimal |
+
 Why `atf15xx-fitter` wins on placement quality and fittability:
 - **RTL sharing + 256-variable SOP minimization:** `yosys/synth_atf15xx.ys` preserves Yosys `$alu` resource sharing without requiring an external `abc` binary, while `src/opt` minimizes both polarities, synthesizes `D`/`~D`/`T`/`~T` registers, exploits hardware `PT2`-XOR, and runs CSE plus fixed-point `ΔMC <= 0` node collapsing.
 - **40-wire UIM fan-in legalization:** Wide ripple-carry and comparator cones that exceed a single 16-MC Logic Block's 40-wire UIM limit (causing `fit1508.exe` to fail on `cnt64_ar_ce` or time out on `shift_alu48`) are automatically factored via order-independent wide-AND prefix reuse, wide-SOP partitioning, and pre-factor `D -> T` conversion.

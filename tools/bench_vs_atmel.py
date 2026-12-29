@@ -390,15 +390,25 @@ def parse_our_fit(fit_path: Path):
     txt = fit_path.read_text()
     mc_m = re.search(r"Macrocells:\s*(\d+)/(\d+)", txt)
     pt_m = re.search(r"Active Product Terms:\s*(\d+)", txt)
+    tpd_m = re.search(r"Worst Combinational tPD:\s*([0-9.]+)\s*ns", txt)
+    fmax_m = re.search(r"Estimated Max Clock:\s*([0-9.]+)\s*MHz", txt)
     uim_total = 0
+    flb_total = 0
+    cas_total = 0
     for line in txt.splitlines():
-        bm = re.match(r"^\s+[A-H]\s+\d+/16\s+(\d+)/40", line)
+        bm = re.match(r"^\s+[A-H]\s+\d+/16\s+(\d+)/40\s+(\d+)/16\s+(\d+)", line)
         if bm:
             uim_total += int(bm.group(1))
+            flb_total += int(bm.group(2))
+            cas_total += int(bm.group(3))
     return {
         "mcs": int(mc_m.group(1)),
         "pts": int(pt_m.group(1)),
         "uim": uim_total,
+        "flb": flb_total,
+        "cas": cas_total,
+        "tpd": float(tpd_m.group(1)) if tpd_m else 0.0,
+        "fmax": float(fmax_m.group(1)) if fmax_m else None,
     }
 
 
@@ -490,7 +500,13 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
     return parsed, dt_ms
 
 
-def run_our_flow(d, work_dir: Path, tech: str = "ATF1502AS", pkg: str = "PLCC44"):
+def run_our_flow(
+    d,
+    work_dir: Path,
+    tech: str = "ATF1502AS",
+    pkg: str = "PLCC44",
+    optimize_speed: bool = False,
+):
     name = d["name"]
     v_file = work_dir / f"{name}.v"
     v_file.write_text(d["verilog"])
@@ -519,6 +535,8 @@ def run_our_flow(d, work_dir: Path, tech: str = "ATF1502AS", pkg: str = "PLCC44"
         "-o", str(jed_file),
         "--report", str(fit_file),
     ]
+    if optimize_speed:
+        cmd.extend(["-O", "speed"])
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, env=ENV, capture_output=True, text=True)
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -760,6 +778,18 @@ def main():
             return f"FAIL ({t:.0f}ms)"
         return f"{r['mcs']:>2}MC/{r['pts']:>2}PT/{r['uim']:>2}UIM {t:>4.0f}ms"
 
+    speed_rows = []
+    speed_targets = {
+        "alu4_74181",
+        "foldback_mux_dec",
+        "mc1_wide_dec",
+        "spi_master",
+        "uart_tx_8n1",
+        "pwm4_spi_soc",
+        "quad_cnt16_bus",
+        "shift_alu48",
+    }
+
     print(f"{'Design':<18} | {'fit1502 (default)':<22} | {'fit1502 (max-opt)':<22} | {'atf15xx-fitter (ours)':<24}")
     print("-" * 95)
 
@@ -776,6 +806,11 @@ def main():
 
         s_our = fmt(r_our, t_our) if r_our else f"FAIL: {err_our}"
         print(f"{d['name']:<18} | {fmt(r_def, t_def):<22} | {fmt(r_opt, t_opt):<22} | {s_our:<24}")
+        if d["name"] in speed_targets and r_our:
+            d_spd = BENCH_WORK / (d["name"] + "_ours_speed")
+            d_spd.mkdir(parents=True)
+            r_spd, t_spd, err_spd = run_our_flow(d, d_spd, optimize_speed=True)
+            speed_rows.append((d["name"], "ATF1502AS", r_our, r_spd, err_spd))
 
     if (PLDFIT_DIR / "fit1508.exe").exists() and (ROOT / "data" / "atf1508as.json.gz").exists():
         print()
@@ -794,6 +829,26 @@ def main():
 
             s_our = fmt(r_our, t_our) if r_our else f"FAIL: {err_our}"
             print(f"{d['name']:<18} | {fmt(r_def, t_def):<22} | {fmt(r_opt, t_opt):<22} | {s_our:<24}")
+            if d["name"] in speed_targets and r_our:
+                d_spd = BENCH_WORK / (d["name"] + "_ours_speed")
+                d_spd.mkdir(parents=True)
+                r_spd, t_spd, err_spd = run_our_flow(
+                    d, d_spd, tech=d["tech"], pkg=d["pkg"], optimize_speed=True
+                )
+                speed_rows.append((d["name"], d["tech"], r_our, r_spd, err_spd))
+
+    if speed_rows:
+        def fmt_spd(r):
+            tpd_s = f"{r['tpd']:.1f}ns" if r["tpd"] > 0 else "—"
+            fmax_s = f"{r['fmax']:.1f}MHz" if r["fmax"] is not None else "—"
+            return f"{r['mcs']:>2}MC/{r['flb']:>2}FLB/{r['cas']:>2}CAS  tPD={tpd_s:<6} Fmax={fmax_s}"
+
+        print()
+        print(f"{'Design (Speed -10)':<18} | {'Device':<9} | {'-O area (default)':<34} | {'-O speed (--optimize-speed)':<34}")
+        print("-" * 105)
+        for name, tech, r_area, r_spd, err_spd in speed_rows:
+            s_spd = fmt_spd(r_spd) if r_spd else f"FAIL: {err_spd}"
+            print(f"{name:<18} | {tech:<9} | {fmt_spd(r_area):<34} | {s_spd:<34}")
 
 
 if __name__ == "__main__":
