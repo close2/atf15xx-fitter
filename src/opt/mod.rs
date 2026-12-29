@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{CpldIr, Cube, IrNode, SignalKind, Sop, StorageKind};
+use crate::ir::{CpldIr, Cube, IrNode, MAX_SIGNALS, SignalKind, Sop, StorageKind, VarMask};
 
 /// Logical OR of two SOP covers with single-cube containment cleanup.
 pub fn or_sop(a: &Sop, b: &Sop) -> Sop {
@@ -55,7 +55,7 @@ pub fn xor_sop(a: &Sop, b: &Sop) -> Sop {
 pub fn cofactor_cubes(cubes: &[Cube], cond: Cube) -> Vec<Cube> {
     let mut out = Vec::with_capacity(cubes.len());
     for c in cubes {
-        if (c.pos & cond.neg) != 0 || (c.neg & cond.pos) != 0 {
+        if !(c.pos & cond.neg).is_empty() || !(c.neg & cond.pos).is_empty() {
             continue;
         }
         let stripped = Cube {
@@ -75,8 +75,8 @@ pub fn is_tautology(cubes: &[Cube]) -> bool {
     if cubes.is_empty() {
         return false;
     }
-    let mut all_pos: u128 = 0;
-    let mut all_neg: u128 = 0;
+    let mut all_pos = VarMask::ZERO;
+    let mut all_neg = VarMask::ZERO;
     for c in cubes {
         if c.is_contradiction() {
             continue;
@@ -87,14 +87,14 @@ pub fn is_tautology(cubes: &[Cube]) -> bool {
         all_pos |= c.pos;
         all_neg |= c.neg;
     }
-    if all_pos == 0 && all_neg == 0 {
+    if all_pos.is_empty() && all_neg.is_empty() {
         return false;
     }
 
     // Unate fast-reject: if no variable appears in both polarities and no cube is empty,
     // assigning 0 to every pos-only variable and 1 to every neg-only variable falsifies all cubes.
     let binate = all_pos & all_neg;
-    if binate == 0 {
+    if binate.is_empty() {
         return false;
     }
 
@@ -123,19 +123,17 @@ pub fn is_tautology(cubes: &[Cube]) -> bool {
     is_tautology(&f_neg)
 }
 
-fn pick_best_binate_var(cubes: &[Cube], mut mask: u128) -> usize {
-    let mut best_var = mask.trailing_zeros() as usize;
+fn pick_best_binate_var(cubes: &[Cube], mut mask: VarMask) -> usize {
+    let mut best_var = mask.first_var().unwrap_or(0);
     let mut best_score = 0usize;
-    while mask != 0 {
-        let v = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let bit = 1u128 << v;
+    while let Some(v) = mask.pop_first() {
+        let bit = VarMask::bit(v);
         let mut p_cnt = 0usize;
         let mut n_cnt = 0usize;
         for c in cubes {
-            if (c.pos & bit) != 0 {
+            if !(c.pos & bit).is_empty() {
                 p_cnt += 1;
-            } else if (c.neg & bit) != 0 {
+            } else if !(c.neg & bit).is_empty() {
                 n_cnt += 1;
             }
         }
@@ -169,28 +167,24 @@ fn complement_cubes(cubes: &[Cube]) -> Vec<Cube> {
         let c = cleaned[0];
         let mut out = Vec::with_capacity(c.literal_count() as usize);
         let mut pm = c.pos;
-        while pm != 0 {
-            let v = pm.trailing_zeros() as usize;
-            pm &= pm - 1;
+        while let Some(v) = pm.pop_first() {
             out.push(Cube::tautology().with_lit(v, false));
         }
         let mut nm = c.neg;
-        while nm != 0 {
-            let v = nm.trailing_zeros() as usize;
-            nm &= nm - 1;
+        while let Some(v) = nm.pop_first() {
             out.push(Cube::tautology().with_lit(v, true));
         }
         return out;
     }
 
-    let mut all_pos = 0u128;
-    let mut all_neg = 0u128;
+    let mut all_pos = VarMask::ZERO;
+    let mut all_neg = VarMask::ZERO;
     for c in &cleaned {
         all_pos |= c.pos;
         all_neg |= c.neg;
     }
     let binate = all_pos & all_neg;
-    let split_var = if binate != 0 {
+    let split_var = if !binate.is_empty() {
         pick_best_binate_var(&cleaned, binate)
     } else {
         pick_best_binate_var(&cleaned, all_pos | all_neg)
@@ -276,10 +270,8 @@ pub fn minimize_sop(sop: &Sop) -> Sop {
     for i in 0..cubes.len() {
         let mut c = cubes[i];
         let mut vars = c.used_vars_mask();
-        while vars != 0 {
-            let v = vars.trailing_zeros() as usize;
-            vars &= vars - 1;
-            let bit = 1u128 << v;
+        while let Some(v) = vars.pop_first() {
+            let bit = VarMask::bit(v);
             let candidate = Cube {
                 pos: c.pos & !bit,
                 neg: c.neg & !bit,
@@ -337,11 +329,11 @@ impl ConeRealization {
         self.sum_cubes.len() + usize::from(self.xor_pt2_cube.is_some())
     }
 
-    pub fn used_vars_mask(&self) -> u128 {
+    pub fn used_vars_mask(&self) -> VarMask {
         let mut m = self
             .sum_cubes
             .iter()
-            .fold(0u128, |acc, c| acc | c.used_vars_mask());
+            .fold(VarMask::ZERO, |acc, c| acc | c.used_vars_mask());
         if let Some(c) = self.xor_pt2_cube {
             m |= c.used_vars_mask();
         }
@@ -391,9 +383,7 @@ pub fn synthesize_comb_cone(target: &Sop) -> ConeRealization {
     if best.total_pterms() >= 2 && best.used_vars_mask().count_ones() <= 16 {
         let mut candidate_pt2s: Vec<Cube> = Vec::new();
         let mut vm = best.used_vars_mask();
-        while vm != 0 {
-            let v = vm.trailing_zeros() as usize;
-            vm &= vm - 1;
+        while let Some(v) = vm.pop_first() {
             candidate_pt2s.push(Cube::tautology().with_lit(v, true));
             candidate_pt2s.push(Cube::tautology().with_lit(v, false));
         }
@@ -477,13 +467,13 @@ pub fn synthesize_reg_cone(kind: StorageKind, reg_sig: usize, data: &Sop) -> Con
 }
 
 fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replacement: &Sop) -> Sop {
-    let bit = 1u128 << var;
-    if (sop.used_vars_mask() & bit) == 0 {
+    let bit = VarMask::bit(var);
+    if (sop.used_vars_mask() & bit).is_empty() {
         return sop.clone();
     }
     let mut accum = Sop::zero();
     for c in &sop.cubes {
-        if (c.pos & bit) != 0 {
+        if !(c.pos & bit).is_empty() {
             let rest = Sop {
                 cubes: vec![Cube {
                     pos: c.pos & !bit,
@@ -491,7 +481,7 @@ fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replaceme
                 }],
             };
             accum = or_sop(&accum, &and_sop(&rest, replacement));
-        } else if (c.neg & bit) != 0 {
+        } else if !(c.neg & bit).is_empty() {
             let rest = Sop {
                 cubes: vec![Cube {
                     pos: c.pos,
@@ -548,121 +538,336 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
         }
     }
 
-    // Timing- & area-driven node collapsing for small non-recursive intermediate CombNodes
-    let mut i = 0;
-    while i < ir.nodes.len() {
-        let sig = ir.nodes[i].signal;
-        let expr = ir.nodes[i].expr.clone();
-        // Skip self-referential nodes or large nodes
-        if (expr.used_vars_mask() & (1u128 << sig)) != 0 || expr.cubes.len() > 4 {
-            i += 1;
-            continue;
-        }
-        let neg_expr = complement_sop(&expr);
-        if neg_expr.cubes.len() > 6 {
-            i += 1;
-            continue;
-        }
-
-        // Tentatively test substitution on all consumers; accept if no consumer exceeds 5 PTs
-        let mut ok = true;
-        let bit = 1u128 << sig;
-
-        for (j, other) in ir.nodes.iter().enumerate() {
-            if j != i && (other.expr.used_vars_mask() & bit) != 0 {
-                let sub = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
-                if sub.cubes.len() > 5 {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            for reg in &ir.registers {
-                if (reg.data.used_vars_mask() & bit) != 0 {
-                    let sub = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
-                    let real = synthesize_reg_cone(reg.kind, reg.signal, &sub);
-                    if real.total_pterms() > 4 {
-                        ok = false;
-                        break;
-                    }
-                }
-                for ctrl in [&reg.clk]
-                    .into_iter()
-                    .chain(reg.ce.iter())
-                    .chain(reg.ar.iter())
-                    .chain(reg.ap.iter())
-                {
-                    if (ctrl.used_vars_mask() & bit) != 0 {
-                        let sub = substitute_var_in_sop(ctrl, sig, &expr, &neg_expr);
-                        if sub.cubes.len() > 1 {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
-                    break;
-                }
-            }
-        }
-        if ok {
-            for out in &ir.outputs {
-                if out.direct_reg.is_none() && (out.data.used_vars_mask() & bit) != 0 {
-                    let sub = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
-                    let real = synthesize_comb_cone(&sub);
-                    if real.total_pterms() > 5 {
-                        ok = false;
-                        break;
-                    }
-                }
-                if let Some(ref oe) = out.oe {
-                    if (oe.used_vars_mask() & bit) != 0 {
-                        let sub = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
-                        if sub.cubes.len() > 1 {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
-                    break;
-                }
-            }
-        }
-
-        if ok {
-            for (j, other) in ir.nodes.iter_mut().enumerate() {
-                if j != i && (other.expr.used_vars_mask() & bit) != 0 {
-                    other.expr = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
-                }
-            }
-            for reg in &mut ir.registers {
-                reg.data = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
-                reg.clk = substitute_var_in_sop(&reg.clk, sig, &expr, &neg_expr);
-                if let Some(ref mut ce) = reg.ce {
-                    *ce = substitute_var_in_sop(ce, sig, &expr, &neg_expr);
-                }
-                if let Some(ref mut ar) = reg.ar {
-                    *ar = substitute_var_in_sop(ar, sig, &expr, &neg_expr);
-                }
-                if let Some(ref mut ap) = reg.ap {
-                    *ap = substitute_var_in_sop(ap, sig, &expr, &neg_expr);
-                }
-            }
-            for out in &mut ir.outputs {
-                if out.direct_reg.is_none() {
-                    out.data = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
-                }
-                if let Some(ref mut oe) = out.oe {
-                    *oe = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
-                }
-            }
-            ir.nodes.remove(i);
+    let comb_mc_cost = |sop: &Sop, base_slots: usize| -> usize {
+        let real = synthesize_comb_cone(sop);
+        let slots = base_slots.saturating_sub(usize::from(real.xor_pt2_cube.is_some()));
+        let n = real.sum_cubes.len();
+        if n <= slots {
+            1
         } else {
-            i += 1;
+            1 + (n - slots).div_ceil(5)
+        }
+    };
+    let reg_mc_cost = |reg: &crate::ir::IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> usize {
+        let (eff_d, has_pt_ce) = match ce_opt {
+            None => (d_sop.clone(), false),
+            Some(ce_s) if ce_s.cubes.len() <= 1 => (d_sop.clone(), true),
+            Some(ce_s) => {
+                let folded = match reg.kind {
+                    StorageKind::Tff => minimize_sop(&and_sop(ce_s, d_sop)),
+                    StorageKind::Dff | StorageKind::Latch => {
+                        let q = Sop::var(reg.signal, true);
+                        let nce = complement_sop(ce_s);
+                        minimize_sop(&or_sop(&and_sop(ce_s, d_sop), &and_sop(&nce, &q)))
+                    }
+                };
+                (folded, false)
+            }
+        };
+        let real = synthesize_reg_cone(reg.kind, reg.signal, &eff_d);
+        let mut slots = 5usize;
+        if real.xor_pt2_cube.is_some() {
+            slots = slots.saturating_sub(1);
+        }
+        if has_pt_ce || reg.clk.cubes.first().map(|c| c.literal_count() > 1).unwrap_or(false) {
+            slots = slots.saturating_sub(1);
+        }
+        if reg.ap.is_some() {
+            slots = slots.saturating_sub(1);
+        }
+        let n = real.sum_cubes.len();
+        if n <= slots {
+            1
+        } else {
+            1 + (n - slots).div_ceil(5)
+        }
+    };
+
+    // Fixed-point ΔMC <= 0 node-collapsing + dead-node elimination!
+    // Collapses any non-recursive intermediate `CombNode` whenever eliminating it keeps total
+    // macrocell demand `<=` current macrocell demand (strictly reducing UIM fan-in and tLAD levels).
+    let output_direct_sigs: VarMask = ir
+        .outputs
+        .iter()
+        .filter_map(|o| {
+            if o.data.cubes.len() == 1
+                && o.data.cubes[0].literal_count() == 1
+                && o.data.cubes[0].neg.is_empty()
+            {
+                Some(o.data.cubes[0].pos)
+            } else {
+                None
+            }
+        })
+        .fold(VarMask::ZERO, |a, b| a | b);
+
+    loop {
+        let mut changed = false;
+
+        // 1. Common Subexpression Elimination (CSE) across IrNodes with identical (or complementary) SOP covers
+        let mut canonical_nodes: BTreeMap<Vec<Cube>, (usize, bool)> = BTreeMap::new();
+        let mut idx_cse = 0;
+        while idx_cse < ir.nodes.len() {
+            let sig = ir.nodes[idx_cse].signal;
+            ir.nodes[idx_cse].expr = minimize_sop(&ir.nodes[idx_cse].expr);
+            let cubes = ir.nodes[idx_cse].expr.cubes.clone();
+            let neg_cubes = minimize_sop(&complement_sop(&ir.nodes[idx_cse].expr)).cubes;
+
+            let replacement_opt = if let Some(&(canon_sig, pol)) = canonical_nodes.get(&cubes) {
+                Some((canon_sig, pol))
+            } else if let Some(&(canon_sig, pol)) = canonical_nodes.get(&neg_cubes) {
+                Some((canon_sig, !pol))
+            } else {
+                None
+            };
+
+            if let Some((canon_sig, pol)) = replacement_opt {
+                let rep_pos = Sop::var(canon_sig, pol);
+                let rep_neg = Sop::var(canon_sig, !pol);
+                let bit = VarMask::bit(sig);
+                for (j, other) in ir.nodes.iter_mut().enumerate() {
+                    if j != idx_cse && !(other.expr.used_vars_mask() & bit).is_empty() {
+                        other.expr = substitute_var_in_sop(&other.expr, sig, &rep_pos, &rep_neg);
+                    }
+                }
+                for reg in &mut ir.registers {
+                    reg.data = substitute_var_in_sop(&reg.data, sig, &rep_pos, &rep_neg);
+                    reg.clk = substitute_var_in_sop(&reg.clk, sig, &rep_pos, &rep_neg);
+                    if let Some(ref mut ce) = reg.ce {
+                        *ce = substitute_var_in_sop(ce, sig, &rep_pos, &rep_neg);
+                    }
+                    if let Some(ref mut ar) = reg.ar {
+                        *ar = substitute_var_in_sop(ar, sig, &rep_pos, &rep_neg);
+                    }
+                    if let Some(ref mut ap) = reg.ap {
+                        *ap = substitute_var_in_sop(ap, sig, &rep_pos, &rep_neg);
+                    }
+                }
+                for out in &mut ir.outputs {
+                    if out.direct_reg.is_none() {
+                        out.data = substitute_var_in_sop(&out.data, sig, &rep_pos, &rep_neg);
+                    }
+                    if let Some(ref mut oe) = out.oe {
+                        *oe = substitute_var_in_sop(oe, sig, &rep_pos, &rep_neg);
+                    }
+                }
+                ir.nodes.remove(idx_cse);
+                changed = true;
+            } else {
+                canonical_nodes.insert(cubes, (sig, true));
+                idx_cse += 1;
+            }
+        }
+
+        // 2. Sweep dead IrNodes not referenced by any other node, register, or output
+        let mut live_mask = VarMask::ZERO;
+        for n in &ir.nodes {
+            live_mask |= n.expr.used_vars_mask();
+        }
+        for r in &ir.registers {
+            live_mask |= r.data.used_vars_mask() | r.clk.used_vars_mask();
+            if let Some(ref ce) = r.ce {
+                live_mask |= ce.used_vars_mask();
+            }
+            if let Some(ref ar) = r.ar {
+                live_mask |= ar.used_vars_mask();
+            }
+            if let Some(ref ap) = r.ap {
+                live_mask |= ap.used_vars_mask();
+            }
+        }
+        for o in &ir.outputs {
+            live_mask |= o.data.used_vars_mask();
+            if let Some(ref oe) = o.oe {
+                live_mask |= oe.used_vars_mask();
+            }
+        }
+        let before_len = ir.nodes.len();
+        ir.nodes.retain(|n| live_mask.contains(n.signal));
+        if ir.nodes.len() != before_len {
+            changed = true;
+        }
+
+        let mut i = 0;
+        while i < ir.nodes.len() {
+            let sig = ir.nodes[i].signal;
+            let bit = VarMask::bit(sig);
+            // Do not collapse a node that is already merged 1:1 with a combinational output pin (`0` extra MC cost!)
+            if !(output_direct_sigs & bit).is_empty() {
+                i += 1;
+                continue;
+            }
+            let expr = ir.nodes[i].expr.clone();
+            if !(expr.used_vars_mask() & bit).is_empty() || expr.cubes.len() > 10 {
+                i += 1;
+                continue;
+            }
+            let neg_expr = complement_sop(&expr);
+            if neg_expr.cubes.len() > 12 {
+                i += 1;
+                continue;
+            }
+
+            let mut mc_before = comb_mc_cost(&expr, 5);
+            let mut mc_after = 0usize;
+            let mut ok = true;
+
+            for (j, other) in ir.nodes.iter().enumerate() {
+                if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
+                    mc_before += comb_mc_cost(&other.expr, 5);
+                    let sub = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                    if sub.cubes.len() > 35 {
+                        ok = false;
+                        break;
+                    }
+                    mc_after += comb_mc_cost(&sub, 5);
+                }
+            }
+            if ok {
+                for reg in &ir.registers {
+                    let touches_d = !(reg.data.used_vars_mask() & bit).is_empty();
+                    let touches_ce = reg
+                        .ce
+                        .as_ref()
+                        .map(|c| !(c.used_vars_mask() & bit).is_empty())
+                        .unwrap_or(false);
+                    if touches_d || touches_ce {
+                        mc_before += reg_mc_cost(reg, &reg.data, &reg.ce);
+                        let sub_d = if touches_d {
+                            substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr)
+                        } else {
+                            reg.data.clone()
+                        };
+                        let sub_ce = reg.ce.as_ref().map(|c| {
+                            if touches_ce {
+                                substitute_var_in_sop(c, sig, &expr, &neg_expr)
+                            } else {
+                                c.clone()
+                            }
+                        });
+                        if sub_d.cubes.len() > 20 {
+                            ok = false;
+                            break;
+                        }
+                        mc_after += reg_mc_cost(reg, &sub_d, &sub_ce);
+                    }
+                    for ctrl in [&reg.clk]
+                        .into_iter()
+                        .chain(reg.ar.iter())
+                        .chain(reg.ap.iter())
+                    {
+                        if !(ctrl.used_vars_mask() & bit).is_empty() {
+                            let sub = substitute_var_in_sop(ctrl, sig, &expr, &neg_expr);
+                            if sub.cubes.len() > 1 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for out in &ir.outputs {
+                    if out.direct_reg.is_none() && !(out.data.used_vars_mask() & bit).is_empty() {
+                        let base_slots = if out.oe.is_some() { 4 } else { 5 };
+                        mc_before += comb_mc_cost(&out.data, base_slots);
+                        let sub = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                        if sub.cubes.len() > 20 {
+                            ok = false;
+                            break;
+                        }
+                        mc_after += comb_mc_cost(&sub, base_slots);
+                    }
+                    if let Some(ref oe) = out.oe {
+                        if !(oe.used_vars_mask() & bit).is_empty() {
+                            let sub = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                            if sub.cubes.len() > 1 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+
+            if ok && mc_after <= mc_before {
+                for (j, other) in ir.nodes.iter_mut().enumerate() {
+                    if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
+                        other.expr = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                    }
+                }
+                for reg in &mut ir.registers {
+                    reg.data = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
+                    reg.clk = substitute_var_in_sop(&reg.clk, sig, &expr, &neg_expr);
+                    if let Some(ref mut ce) = reg.ce {
+                        *ce = substitute_var_in_sop(ce, sig, &expr, &neg_expr);
+                    }
+                    if let Some(ref mut ar) = reg.ar {
+                        *ar = substitute_var_in_sop(ar, sig, &expr, &neg_expr);
+                    }
+                    if let Some(ref mut ap) = reg.ap {
+                        *ap = substitute_var_in_sop(ap, sig, &expr, &neg_expr);
+                    }
+                }
+                for out in &mut ir.outputs {
+                    if out.direct_reg.is_none() {
+                        out.data = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                    }
+                    if let Some(ref mut oe) = out.oe {
+                        *oe = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                    }
+                }
+                ir.nodes.remove(i);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+
+        if !changed {
+            break;
         }
     }
+
+    // Collect dead CombNode signal IDs freed by CSE / node-collapsing so helper allocation reuses them
+    // before growing toward MAX_SIGNALS.
+    let mut live_ids = VarMask::ZERO;
+    for n in &ir.nodes {
+        live_ids.set(n.signal, true);
+        live_ids |= n.expr.used_vars_mask();
+    }
+    for r in &ir.registers {
+        live_ids.set(r.signal, true);
+        live_ids |= r.data.used_vars_mask() | r.clk.used_vars_mask();
+        if let Some(ref ce) = r.ce {
+            live_ids |= ce.used_vars_mask();
+        }
+        if let Some(ref ar) = r.ar {
+            live_ids |= ar.used_vars_mask();
+        }
+        if let Some(ref ap) = r.ap {
+            live_ids |= ap.used_vars_mask();
+        }
+    }
+    for o in &ir.outputs {
+        live_ids |= o.data.used_vars_mask();
+        if let Some(ref oe) = o.oe {
+            live_ids |= oe.used_vars_mask();
+        }
+    }
+    let mut free_comb_ids: Vec<usize> = ir
+        .signals
+        .iter()
+        .filter(|s| s.kind == SignalKind::CombNode && !live_ids.contains(s.id))
+        .map(|s| s.id)
+        .rev()
+        .collect();
 
     // Legalize multi-cube CE by folding into D/T; legalize multi-cube CLK/AR/AP/OE via shared helper CombNodes
     let mut helper_nodes: BTreeMap<Vec<Cube>, usize> = BTreeMap::new();
@@ -675,17 +880,27 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
         if let Some(&sig_id) = helper_nodes.get(&sop.cubes) {
             return Ok(Sop::var(sig_id, true));
         }
-        let name = format!("${prefix}_{}", signals.len());
-        let id = signals.len();
-        if id >= 128 {
-            return Err("exceeded 128 internal signal limit while factoring control terms".to_string());
-        }
-        signals.push(crate::ir::IrSignal {
-            id,
-            name: name.clone(),
-            kind: SignalKind::CombNode,
-        });
-        sig_map.insert(name, id);
+        let id = if let Some(reused) = free_comb_ids.pop() {
+            let old_name = std::mem::take(&mut signals[reused].name);
+            sig_map.remove(&old_name);
+            let name = format!("${prefix}_{reused}");
+            signals[reused].name = name.clone();
+            sig_map.insert(name, reused);
+            reused
+        } else {
+            let new_id = signals.len();
+            if new_id >= MAX_SIGNALS {
+                return Err(format!("exceeded {MAX_SIGNALS} internal signal limit while factoring control terms"));
+            }
+            let name = format!("${prefix}_{new_id}");
+            signals.push(crate::ir::IrSignal {
+                id: new_id,
+                name: name.clone(),
+                kind: SignalKind::CombNode,
+            });
+            sig_map.insert(name, new_id);
+            new_id
+        };
         nodes.push(IrNode {
             signal: id,
             expr: sop.clone(),
@@ -756,6 +971,230 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                     "oe",
                 )?);
             }
+        }
+    }
+
+    // Legalize wide cubes (>16 literals) and wide multi-cube SOPs (>22 variables) so no single
+    // 16-MC Logic Block exceeds its physical 40-wire UIM fan-in limit.
+    const MAX_CUBE_LITS: usize = 16;
+    const MAX_SOP_VARS: usize = 22;
+    const GROUP_TARGET_VARS: usize = 16;
+    const MAX_SOP_CUBES: usize = 35;
+
+    let mut wide_helper_sigs = VarMask::ZERO;
+    let mut wide_prefixes: Vec<(Cube, usize)> = Vec::new();
+
+    let factor_wide_cubes = |sop: &mut Sop,
+                             wide_helper_sigs: &mut VarMask,
+                             wide_prefixes: &mut Vec<(Cube, usize)>,
+                             alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
+     -> Result<(), String> {
+        let mut changed = false;
+        for c in &mut sop.cubes {
+            while (c.literal_count() as usize) > MAX_CUBE_LITS {
+                // First reuse any previously allocated wide-AND prefix covered by `c`,
+                // making reuse completely independent of signal ID ordering.
+                let mut reused_any = false;
+                for &(p_cube, p_id) in wide_prefixes.iter() {
+                    if !c.pos.contains(p_id) && !c.neg.contains(p_id) && p_cube.covers(c) {
+                        c.pos &= !p_cube.pos;
+                        c.neg &= !p_cube.neg;
+                        *c = c.with_lit(p_id, true);
+                        changed = true;
+                        reused_any = true;
+                    }
+                }
+                if (c.literal_count() as usize) <= MAX_CUBE_LITS {
+                    break;
+                }
+                if reused_any {
+                    continue;
+                }
+
+                let mut lits: Vec<(usize, bool)> = Vec::with_capacity(c.literal_count() as usize);
+                let mut pm = c.pos;
+                while let Some(v) = pm.pop_first() {
+                    lits.push((v, true));
+                }
+                let mut nm = c.neg;
+                while let Some(v) = nm.pop_first() {
+                    lits.push((v, false));
+                }
+                // Place existing wide-prefix helpers first, then lowest signal IDs, for canonical
+                // ripple-block prefix chaining across wide datapaths (e.g. 64-bit counters).
+                lits.sort_by_key(|&(v, _)| (!wide_helper_sigs.contains(v), v));
+
+                let mut chunk = Cube::tautology();
+                for &(v, pol) in lits.iter().take(MAX_CUBE_LITS) {
+                    let bit = VarMask::bit(v);
+                    c.pos &= !bit;
+                    c.neg &= !bit;
+                    chunk = chunk.with_lit(v, pol);
+                }
+                let h_sop = alloc(&Sop { cubes: vec![chunk] }, "wide_and")?;
+                let h_id = h_sop.cubes[0].pos.first_var().unwrap();
+                wide_helper_sigs.set(h_id, true);
+                if !wide_prefixes.iter().any(|&(_, id)| id == h_id) {
+                    wide_prefixes.push((chunk, h_id));
+                }
+                *c = c.with_lit(h_id, true);
+                changed = true;
+            }
+        }
+        if changed {
+            *sop = minimize_sop(sop);
+        }
+        Ok(())
+    };
+
+    let partition_wide_sop =
+        |sop: &mut Sop, alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
+         -> Result<(), String> {
+            while (sop.used_vars_mask().count_ones() as usize) > MAX_SOP_VARS
+                && sop.cubes.len() > 1
+            {
+                let (seed_idx, _) = sop
+                    .cubes
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(idx, c)| (c.used_vars_mask().count_ones(), usize::MAX - idx))
+                    .unwrap();
+                let mut selected = vec![false; sop.cubes.len()];
+                selected[seed_idx] = true;
+                let mut group_vars = sop.cubes[seed_idx].used_vars_mask();
+                let mut selected_count = 1usize;
+
+                loop {
+                    let mut best: Option<(u32, usize)> = None;
+                    for (j, c) in sop.cubes.iter().enumerate() {
+                        if selected[j] {
+                            continue;
+                        }
+                        let union_cnt = (group_vars | c.used_vars_mask()).count_ones();
+                        if (union_cnt as usize) <= GROUP_TARGET_VARS {
+                            match best {
+                                None => best = Some((union_cnt, j)),
+                                Some((bc, _)) if union_cnt < bc => best = Some((union_cnt, j)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let Some((_, next_idx)) = best else {
+                        break;
+                    };
+                    selected[next_idx] = true;
+                    group_vars |= sop.cubes[next_idx].used_vars_mask();
+                    selected_count += 1;
+                }
+
+                if group_vars.count_ones() <= 1 || selected_count >= sop.cubes.len() {
+                    break;
+                }
+
+                let mut group_cubes = Vec::with_capacity(selected_count);
+                let mut rem_cubes = Vec::with_capacity(sop.cubes.len() - selected_count + 1);
+                for (j, &c) in sop.cubes.iter().enumerate() {
+                    if selected[j] {
+                        group_cubes.push(c);
+                    } else {
+                        rem_cubes.push(c);
+                    }
+                }
+                let group_sop = minimize_sop(&Sop { cubes: group_cubes });
+                let h_sop = alloc(&group_sop, "wide_or")?;
+                rem_cubes.push(h_sop.cubes[0]);
+                *sop = minimize_sop(&Sop { cubes: rem_cubes });
+            }
+            Ok(())
+        };
+
+    let split_oversized_sop =
+        |sop: &mut Sop, alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
+         -> Result<(), String> {
+            while sop.cubes.len() > MAX_SOP_CUBES {
+                let split_at = 20.min(sop.cubes.len() - 1);
+                let group_cubes = sop.cubes[..split_at].to_vec();
+                let mut rem_cubes = sop.cubes[split_at..].to_vec();
+                let group_sop = minimize_sop(&Sop { cubes: group_cubes });
+                let h_sop = alloc(&group_sop, "wide_cas")?;
+                rem_cubes.push(h_sop.cubes[0]);
+                *sop = minimize_sop(&Sop { cubes: rem_cubes });
+            }
+            Ok(())
+        };
+
+    let orig_nodes_len = ir.nodes.len();
+    for idx in 0..orig_nodes_len {
+        let mut expr = ir.nodes[idx].expr.clone();
+        let mut alloc = |s: &Sop, prefix: &str| {
+            alloc_helper(
+                &mut ir.signals,
+                &mut ir.signal_by_name,
+                &mut ir.nodes,
+                s,
+                prefix,
+            )
+        };
+        factor_wide_cubes(&mut expr, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+        partition_wide_sop(&mut expr, &mut alloc)?;
+        split_oversized_sop(&mut expr, &mut alloc)?;
+        ir.nodes[idx].expr = expr;
+    }
+
+    for reg in &mut ir.registers {
+        // Pre-convert wide DFF cones to TFF before wide-cone factoring so XOR-expanded counter/shift
+        // expressions (e.g. Yosys `D = q[i] ^ (ce & q[0..i-1])`) collapse to compact T cones instead
+        // of triggering unnecessary `$wide_or` helper splits.
+        if reg.kind == StorageKind::Dff {
+            let has_wide_cube = reg
+                .data
+                .cubes
+                .iter()
+                .any(|c| (c.literal_count() as usize) > MAX_CUBE_LITS);
+            let has_wide_sop = (reg.data.used_vars_mask().count_ones() as usize) > MAX_SOP_VARS;
+            if has_wide_cube || has_wide_sop {
+                let t_sop = xor_sop(&reg.data, &Sop::var(reg.signal, true));
+                if t_sop.cubes.len() < reg.data.cubes.len() {
+                    reg.kind = StorageKind::Tff;
+                    reg.data = t_sop;
+                    reg.fast_input_pad = None;
+                }
+            }
+        }
+        let mut alloc = |s: &Sop, prefix: &str| {
+            alloc_helper(
+                &mut ir.signals,
+                &mut ir.signal_by_name,
+                &mut ir.nodes,
+                s,
+                prefix,
+            )
+        };
+        factor_wide_cubes(&mut reg.data, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+        partition_wide_sop(&mut reg.data, &mut alloc)?;
+        split_oversized_sop(&mut reg.data, &mut alloc)?;
+        if let Some(ref mut ce) = reg.ce {
+            factor_wide_cubes(ce, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+        }
+    }
+
+    for out in &mut ir.outputs {
+        let mut alloc = |s: &Sop, prefix: &str| {
+            alloc_helper(
+                &mut ir.signals,
+                &mut ir.signal_by_name,
+                &mut ir.nodes,
+                s,
+                prefix,
+            )
+        };
+        if out.direct_reg.is_none() {
+            factor_wide_cubes(&mut out.data, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+            partition_wide_sop(&mut out.data, &mut alloc)?;
+            split_oversized_sop(&mut out.data, &mut alloc)?;
+        }
+        if let Some(ref mut oe) = out.oe {
+            factor_wide_cubes(oe, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         }
     }
 

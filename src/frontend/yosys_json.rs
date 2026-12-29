@@ -13,7 +13,7 @@ use crate::opt::{and_sop, complement_sop, minimize_sop, or_sop, xor_sop};
 
 /// Maximum product-term count allowed on a multi-fanout internal net before splitting it into
 /// a dedicated buried `IrNode` to prevent exponential SOP blow-up across XOR/adder chains.
-const NODE_SPLIT_CUBE_THRESHOLD: usize = 8;
+const NODE_SPLIT_CUBE_THRESHOLD: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum BitRef {
@@ -365,9 +365,11 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
     let mut s_dff_cells: Vec<(String, u64, &YosysCell)> = Vec::new();
     let mut fanout_count: BTreeMap<u64, usize> = BTreeMap::new();
 
+    let mut output_net_ids: BTreeSet<u64> = BTreeSet::new();
     for (_, bref) in &output_ports {
         if let BitRef::Net(nid) = bref {
             *fanout_count.entry(*nid).or_insert(0) += 1;
+            output_net_ids.insert(*nid);
         }
     }
 
@@ -443,6 +445,45 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
         }
     }
 
+    // Track nets feeding multiplicative gate inputs (AND/XOR/MUX-S) so deep fanout==1 ripple-comparator
+    // chains split cleanly before flattening exponentially into >200-cube SOPs, without breaking
+    // additive OR trees or D->T cancellable XOR-into-MUX register cones.
+    let mut mult_input_nets: BTreeSet<u64> = BTreeSet::new();
+    for &(_, cell) in comb_drivers.values() {
+        let ct = cell.cell_type.as_str();
+        let is_mult = matches!(
+            ct,
+            "$_AND_"
+                | "$and"
+                | "$logic_and"
+                | "$_NAND_"
+                | "$_ANDNOT_"
+                | "$_ORNOT_"
+                | "$_XOR_"
+                | "$xor"
+                | "$_XNOR_"
+                | "$xnor"
+        );
+        let is_mux = matches!(ct, "$_MUX_" | "$mux");
+        if !is_mult && !is_mux {
+            continue;
+        }
+        for (p, bits) in &cell.connections {
+            let is_out = cell
+                .port_directions
+                .get(p)
+                .map(|d| d == "output")
+                .unwrap_or(matches!(p.as_str(), "Y" | "Q"));
+            if !is_out && (is_mult || p == "S") {
+                for b in bits {
+                    if let Ok(BitRef::Net(in_nid)) = parse_bit(b) {
+                        mult_input_nets.insert(in_nid);
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Recursive memoized SOP builder with cycle detection & multi-fanout node splitting
     struct ConeBuilder<'a> {
         ir: &'a mut CpldIr,
@@ -450,6 +491,8 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
         net_to_leaf_sig: &'a BTreeMap<u64, usize>,
         net_human_names: &'a BTreeMap<u64, String>,
         fanout_count: &'a BTreeMap<u64, usize>,
+        output_net_ids: &'a BTreeSet<u64>,
+        mult_input_nets: &'a BTreeSet<u64>,
         memo: BTreeMap<u64, Sop>,
         visiting: BTreeSet<u64>,
     }
@@ -569,11 +612,11 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                             match (b0, b1) {
                                 (true, false) => prod = and_sop(&prod, &inv_sops[i]),
                                 (false, true) => prod = and_sop(&prod, &in_sops[i]),
-                                (false, false) => {
+                                (false, false) => {} // don't-care ('-')
+                                (true, true) => {
                                     prod = Sop::zero();
                                     break;
                                 }
-                                (true, true) => {}
                             }
                         }
                         total = or_sop(&total, &prod);
@@ -591,7 +634,15 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             let mut min_sop = minimize_sop(&raw_sop);
 
             let fanout = self.fanout_count.get(&nid).copied().unwrap_or(0);
-            if fanout > 1 && min_sop.cubes.len() > NODE_SPLIT_CUBE_THRESHOLD {
+            let split_because_output =
+                self.output_net_ids.contains(&nid) && min_sop.cubes.len() >= 3;
+            let split_because_deep_chain = self.mult_input_nets.contains(&nid)
+                && min_sop.cubes.len() >= 11
+                && minimize_sop(&complement_sop(&min_sop)).cubes.len() >= 11;
+            if (fanout > 1
+                && (min_sop.cubes.len() >= NODE_SPLIT_CUBE_THRESHOLD || split_because_output))
+                || split_because_deep_chain
+            {
                 let node_name = self
                     .net_human_names
                     .get(&nid)
@@ -619,6 +670,8 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             net_to_leaf_sig: &net_to_leaf_sig,
             net_human_names: &net_human_names,
             fanout_count: &fanout_count,
+            output_net_ids: &output_net_ids,
+            mult_input_nets: &mult_input_nets,
             memo: BTreeMap::new(),
             visiting: BTreeSet::new(),
         };

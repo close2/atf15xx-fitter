@@ -2,7 +2,7 @@
 //! legal ATF15xx macrocell configurations (including cascade chains and dual-resource
 //! "Logic Doubling" where a combinational output pin co-hosts a buried 1-PT flip-flop).
 
-use crate::ir::{CpldIr, Cube, Sop, StorageKind};
+use crate::ir::{CpldIr, Cube, Sop, StorageKind, VarMask};
 use crate::opt::{ConeRealization, synthesize_comb_cone, synthesize_reg_cone};
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub enum ClockSource {
         sig_id: usize,
         inverted: bool,
         fallback_cube: Cube,
+        guaranteed: bool,
     },
     /// Product-term clock on `PT4` (`pt4_mux = "clk_ce", pt4_func = "clk"`).
     ProductTerm(Cube),
@@ -25,6 +26,7 @@ pub enum ClearSource {
         sig_id: usize,
         inverted: bool,
         fallback_cube: Cube,
+        guaranteed: bool,
     },
     /// Product-term async reset on `PT3`.
     ProductTerm(Cube),
@@ -41,6 +43,7 @@ pub enum OeSource {
         sig_id: usize,
         inverted: bool,
         fallback_cube: Cube,
+        guaranteed: bool,
     },
     /// Product-term OE on `PT5` (`oe_mux = "VCC_pt5", pt5_mux = "as_oe", pt5_func = "oe"`).
     ProductTerm(Cube),
@@ -54,6 +57,7 @@ pub struct CoPackedRegister {
     /// Single active-high product term placed in `PT2` (`d_mux = "fast", dfast_mux = "pt2"`).
     pub d_pt2_cube: Cube,
     pub clk: ClockSource,
+    pub ce_cube: Option<Cube>,
     pub ar: ClearSource,
 }
 
@@ -91,20 +95,37 @@ impl PackedUnit {
         if self.cone.xor_pt2_cube.is_some() || self.copacked_reg.is_some() {
             slots -= 1;
         }
-        // PT3 reserved if AR may need PT3
-        let has_ar = !matches!(self.ar, ClearSource::None)
+        // PT3 reserved only if AR is NOT guaranteed to use dedicated GCLR
+        let needs_pt3_for_ar = |ar: &ClearSource| -> bool {
+            match ar {
+                ClearSource::None => false,
+                ClearSource::CandidateGlobal { guaranteed, .. } => !*guaranteed,
+                ClearSource::ProductTerm(_) => true,
+            }
+        };
+        let has_pt3_ar = needs_pt3_for_ar(&self.ar)
             || self
                 .copacked_reg
                 .as_ref()
-                .map(|r| !matches!(r.ar, ClearSource::None))
+                .map(|r| needs_pt3_for_ar(&r.ar))
                 .unwrap_or(false);
-        if has_ar {
+        if has_pt3_ar {
             slots -= 1;
         }
-        // PT4 reserved if CE is present or CLK might need PT4
+        // PT4 reserved only if CE is present or CLK is NOT guaranteed to use GCLK1..3
+        let needs_pt4_for_clk = |clk: &ClockSource| -> bool {
+            match clk {
+                ClockSource::CandidateGlobal { guaranteed, .. } => !*guaranteed,
+                ClockSource::ProductTerm(_) => true,
+            }
+        };
         let uses_pt4 = self.ce_cube.is_some()
-            || self.clk.is_some()
-            || self.copacked_reg.is_some();
+            || self.clk.as_ref().map(needs_pt4_for_clk).unwrap_or(false)
+            || self
+                .copacked_reg
+                .as_ref()
+                .map(|co| co.ce_cube.is_some() || needs_pt4_for_clk(&co.clk))
+                .unwrap_or(false);
         if uses_pt4 {
             slots -= 1;
         }
@@ -145,9 +166,9 @@ impl PackedUnit {
     }
 
     /// Mask of all `CpldIr` signal IDs read through the UIM by this unit (including control fallbacks).
-    pub fn uim_signal_mask(&self) -> u128 {
+    pub fn uim_signal_mask(&self) -> VarMask {
         let mut mask = if self.fast_input_pad.is_some() && self.primary_reg_idx.is_some() {
-            0
+            VarMask::ZERO
         } else {
             self.cone.used_vars_mask()
         };
@@ -158,15 +179,31 @@ impl PackedUnit {
             mask |= c.used_vars_mask();
         }
         match &self.clk {
-            Some(ClockSource::CandidateGlobal { fallback_cube, .. })
-            | Some(ClockSource::ProductTerm(fallback_cube)) => {
+            Some(ClockSource::CandidateGlobal {
+                fallback_cube,
+                guaranteed,
+                ..
+            }) => {
+                if !*guaranteed {
+                    mask |= fallback_cube.used_vars_mask();
+                }
+            }
+            Some(ClockSource::ProductTerm(fallback_cube)) => {
                 mask |= fallback_cube.used_vars_mask();
             }
             None => {}
         }
         match &self.ar {
-            ClearSource::CandidateGlobal { fallback_cube, .. }
-            | ClearSource::ProductTerm(fallback_cube) => {
+            ClearSource::CandidateGlobal {
+                fallback_cube,
+                guaranteed,
+                ..
+            } => {
+                if !*guaranteed {
+                    mask |= fallback_cube.used_vars_mask();
+                }
+            }
+            ClearSource::ProductTerm(fallback_cube) => {
                 mask |= fallback_cube.used_vars_mask();
             }
             ClearSource::None => {}
@@ -180,15 +217,34 @@ impl PackedUnit {
         }
         if let Some(ref co) = self.copacked_reg {
             mask |= co.d_pt2_cube.used_vars_mask();
+            if let Some(ce) = co.ce_cube {
+                mask |= ce.used_vars_mask();
+            }
             match &co.clk {
-                ClockSource::CandidateGlobal { fallback_cube, .. }
-                | ClockSource::ProductTerm(fallback_cube) => {
+                ClockSource::CandidateGlobal {
+                    fallback_cube,
+                    guaranteed,
+                    ..
+                } => {
+                    if !*guaranteed {
+                        mask |= fallback_cube.used_vars_mask();
+                    }
+                }
+                ClockSource::ProductTerm(fallback_cube) => {
                     mask |= fallback_cube.used_vars_mask();
                 }
             }
             match &co.ar {
-                ClearSource::CandidateGlobal { fallback_cube, .. }
-                | ClearSource::ProductTerm(fallback_cube) => {
+                ClearSource::CandidateGlobal {
+                    fallback_cube,
+                    guaranteed,
+                    ..
+                } => {
+                    if !*guaranteed {
+                        mask |= fallback_cube.used_vars_mask();
+                    }
+                }
+                ClearSource::ProductTerm(fallback_cube) => {
                     mask |= fallback_cube.used_vars_mask();
                 }
                 ClearSource::None => {}
@@ -202,23 +258,21 @@ fn max_common_prefix_group(cubes: &[Cube]) -> usize {
     let mut best = 0usize;
     for c in cubes {
         let mut vars = c.used_vars_mask();
-        while vars != 0 {
-            let v = vars.trailing_zeros() as usize;
-            vars &= vars - 1;
-            let bit = 1u128 << v;
+        while let Some(v) = vars.pop_first() {
+            let bit = VarMask::bit(v);
             let prefix = Cube {
                 pos: c.pos & !bit,
                 neg: c.neg & !bit,
             };
             let p_used = prefix.used_vars_mask();
-            let mut seen = 0u128;
+            let mut seen = VarMask::ZERO;
             let mut cnt = 0usize;
             for cand in cubes {
                 if (cand.pos & prefix.pos) != prefix.pos || (cand.neg & prefix.neg) != prefix.neg {
                     continue;
                 }
                 let extra = cand.used_vars_mask() & !p_used;
-                if extra.count_ones() == 1 && (seen & extra) == 0 {
+                if extra.count_ones() == 1 && (seen & extra).is_empty() {
                     seen |= extra;
                     cnt += 1;
                 }
@@ -234,13 +288,17 @@ fn single_input_literal(ir: &CpldIr, cube: Cube) -> Option<(usize, bool)> {
         return None;
     }
     let mask = cube.used_vars_mask();
-    let sig_id = mask.trailing_zeros() as usize;
-    let pol = (cube.pos & mask) != 0;
+    let sig_id = mask.first_var()?;
+    let pol = !(cube.pos & mask).is_empty();
     let _ = ir;
     Some((sig_id, pol))
 }
 
-fn classify_clock(ir: &CpldIr, sop: &Sop) -> Result<ClockSource, String> {
+fn classify_clock(
+    ir: &CpldIr,
+    sop: &Sop,
+    guaranteed_gclks: &std::collections::BTreeSet<usize>,
+) -> Result<ClockSource, String> {
     if sop.cubes.is_empty() {
         return Err("register has constant-0 clock".to_string());
     }
@@ -254,13 +312,18 @@ fn classify_clock(ir: &CpldIr, sop: &Sop) -> Result<ClockSource, String> {
                 sig_id,
                 inverted: !pol,
                 fallback_cube: c,
+                guaranteed: guaranteed_gclks.contains(&sig_id),
             });
         }
     }
     Ok(ClockSource::ProductTerm(c))
 }
 
-fn classify_clear(ir: &CpldIr, sop_opt: &Option<Sop>) -> Result<ClearSource, String> {
+fn classify_clear(
+    ir: &CpldIr,
+    sop_opt: &Option<Sop>,
+    guaranteed_gclr: Option<usize>,
+) -> Result<ClearSource, String> {
     let Some(sop) = sop_opt else {
         return Ok(ClearSource::None);
     };
@@ -277,6 +340,7 @@ fn classify_clear(ir: &CpldIr, sop_opt: &Option<Sop>) -> Result<ClearSource, Str
                 sig_id,
                 inverted: !pol,
                 fallback_cube: c,
+                guaranteed: guaranteed_gclr == Some(sig_id),
             });
         }
     }
@@ -302,6 +366,7 @@ fn classify_oe(ir: &CpldIr, sop_opt: &Option<Sop>) -> Result<OeSource, String> {
             sig_id,
             inverted: !pol,
             fallback_cube: c,
+            guaranteed: false,
         });
     }
     Ok(OeSource::ProductTerm(c))
@@ -310,9 +375,21 @@ fn classify_oe(ir: &CpldIr, sop_opt: &Option<Sop>) -> Result<OeSource, String> {
 /// Pack `CpldIr` into `PackedUnit`s, automatically applying dual-packing ("Logic Doubling")
 /// whenever buried 1-PT registers can co-inhabit combinational output macrocells to fit within
 /// `max_macrocells` (or when `enable_logic_doubling` reduces macrocell pressure).
-pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>, String> {
+pub fn pack_design(
+    ir: &CpldIr,
+    max_macrocells: usize,
+    guaranteed_gclks: &std::collections::BTreeSet<usize>,
+    guaranteed_gclr: Option<usize>,
+) -> Result<Vec<PackedUnit>, String> {
     let mut units: Vec<PackedUnit> = Vec::new();
     let mut claimed_regs = vec![false; ir.registers.len()];
+    let mut claimed_nodes = vec![false; ir.nodes.len()];
+    let node_by_sig: std::collections::BTreeMap<usize, usize> = ir
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.signal, i))
+        .collect();
 
     // 1. Pack external outputs (combinational or direct registered outputs)
     for (out_idx, out) in ir.outputs.iter().enumerate() {
@@ -358,7 +435,7 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
                 );
             if !claimed_regs[reg_idx] && !pt5_conflict {
                 claimed_regs[reg_idx] = true;
-                let mut clk = classify_clock(ir, &reg.clk)?;
+                let mut clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
                 let mut ce_cube = reg.ce.as_ref().and_then(|s| s.cubes.first().copied());
                 let mut data_sop = reg.data.clone();
                 // PT4 cannot be both product-term CLK and CE simultaneously
@@ -373,10 +450,10 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
                         ),
                     };
                     ce_cube = None;
-                    clk = classify_clock(ir, &reg.clk)?;
+                    clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
                 }
                 let cone = synthesize_reg_cone(reg.kind, reg.signal, &data_sop);
-                let ar = classify_clear(ir, &reg.ar)?;
+                let ar = classify_clear(ir, &reg.ar, guaranteed_gclr)?;
                 let ap_cube = reg.ap.as_ref().and_then(|s| s.cubes.first().copied());
                 let uid = units.len();
                 units.push(PackedUnit {
@@ -401,14 +478,28 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
             }
         }
 
-        // Combinational output macrocell (including split reg->comb output)
-        let cone = synthesize_comb_cone(&out.data);
+        // Combinational output macrocell: if `out.data` is directly an unclaimed `CombNode` (`fb_mux = comb`),
+        // merge that `CombNode` onto this output macrocell so `IO.A = xt` AND `MC.FB = xt` share ONE macrocell!
+        let mut merged_fb_sig = None;
+        let mut eff_out_sop = &out.data;
+        if out.data.cubes.len() == 1 && out.data.cubes[0].literal_count() == 1 && out.data.cubes[0].neg.is_empty() {
+            let sig_id = out.data.cubes[0].pos.first_var().unwrap();
+            if let Some(&n_idx) = node_by_sig.get(&sig_id) {
+                if !claimed_nodes[n_idx] {
+                    claimed_nodes[n_idx] = true;
+                    merged_fb_sig = Some(sig_id);
+                    eff_out_sop = &ir.nodes[n_idx].expr;
+                }
+            }
+        }
+
+        let cone = synthesize_comb_cone(eff_out_sop);
         let uid = units.len();
         units.push(PackedUnit {
             id: uid,
             label: out.name.clone(),
             output_idx: Some(out_idx),
-            fb_signal: None,
+            fb_signal: merged_fb_sig,
             primary_reg_idx: None,
             copacked_reg: None,
             cone,
@@ -424,8 +515,11 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
         });
     }
 
-    // 2. Pack intermediate buried combinational nodes
-    for node in &ir.nodes {
+    // 2. Pack remaining unclaimed intermediate buried combinational nodes
+    for (n_idx, node) in ir.nodes.iter().enumerate() {
+        if claimed_nodes[n_idx] {
+            continue;
+        }
         let cone = synthesize_comb_cone(&node.expr);
         let uid = units.len();
         units.push(PackedUnit {
@@ -454,7 +548,7 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
         if claimed_regs[reg_idx] {
             continue;
         }
-        let clk = classify_clock(ir, &reg.clk)?;
+        let clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
         let mut ce_cube = reg.ce.as_ref().and_then(|s| s.cubes.first().copied());
         let mut data_sop = reg.data.clone();
         let mut fast_in = reg.fast_input_pad.clone();
@@ -472,7 +566,7 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
             fast_in = None;
         }
         let cone = synthesize_reg_cone(reg.kind, reg.signal, &data_sop);
-        let ar = classify_clear(ir, &reg.ar)?;
+        let ar = classify_clear(ir, &reg.ar, guaranteed_gclr)?;
         let ap_cube = reg.ap.as_ref().and_then(|s| s.cubes.first().copied());
         let uid = units.len();
         buried_reg_unit_indices.push(uid);
@@ -496,25 +590,22 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
         });
     }
 
-    // 4. Logic Doubling: if total MC demand (including cascade donors) exceeds `max_macrocells`,
-    // co-pack eligible 1-PT buried D-FFs onto active-high combinational output macrocells!
-    let total_mc_demand = |us: &[PackedUnit]| -> usize {
-        us.iter()
-            .filter(|u| !(u.output_idx.is_some() && matches!(u.oe, OeSource::Disabled) && u.primary_reg_idx.is_none()))
-            .map(|u| 1 + u.required_cascade_donors())
-            .sum()
-    };
-
-    if total_mc_demand(&units) > max_macrocells {
+    // 4. Logic Doubling: co-pack eligible 1-PT buried D-FFs onto active-high combinational output macrocells
+    // to minimize total macrocell count!
+    let _ = max_macrocells;
+    {
         let mut to_remove: Vec<usize> = Vec::new();
         for &b_uid in &buried_reg_unit_indices {
-            if total_mc_demand(&units) - to_remove.len() <= max_macrocells {
-                break;
-            }
             let b_reg_idx = units[b_uid].primary_reg_idx.unwrap();
             let reg = &ir.registers[b_reg_idx];
-            // Eligible for PT2 fast-D co-packing: edge-triggered D-FF, no CE, no AP, active-high 1-cube D
-            if reg.kind != StorageKind::Dff || reg.ce.is_some() || reg.ap.is_some() {
+            // Eligible for PT2 fast-D co-packing: edge-triggered D-FF, no AP, active-high 1-cube D,
+            // and at most 1-cube CE (when using a candidate global clock)
+            if reg.kind != StorageKind::Dff || reg.ap.is_some() {
+                continue;
+            }
+            let co_clk = units[b_uid].clk.clone().unwrap();
+            let co_ce = units[b_uid].ce_cube;
+            if co_ce.is_some() && matches!(co_clk, ClockSource::ProductTerm(_)) {
                 continue;
             }
             let min_d = crate::opt::minimize_sop(&reg.data);
@@ -522,7 +613,6 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
                 continue;
             }
             let d_cube = min_d.cubes[0];
-            let co_clk = units[b_uid].clk.clone().unwrap();
             let co_ar = units[b_uid].ar.clone();
             let sig_id = reg.signal;
 
@@ -545,7 +635,7 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
                 if !matches!(co_ar, ClearSource::None) {
                     avail_slots -= 1; // PT3
                 }
-                if matches!(co_clk, ClockSource::ProductTerm(_)) {
+                if matches!(co_clk, ClockSource::ProductTerm(_)) || co_ce.is_some() {
                     avail_slots -= 1; // PT4
                 }
                 if matches!(
@@ -560,6 +650,7 @@ pub fn pack_design(ir: &CpldIr, max_macrocells: usize) -> Result<Vec<PackedUnit>
                         sig_id,
                         d_pt2_cube: d_cube,
                         clk: co_clk,
+                        ce_cube: co_ce,
                         ar: co_ar,
                     });
                     host.fb_signal = Some(sig_id);

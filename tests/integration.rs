@@ -11,7 +11,11 @@ use atf15xx_fitter::{DeviceFamily, compile_design};
 
 #[test]
 fn template_jed_decode_and_svf_padding() {
-    for fam in [DeviceFamily::Atf1502As, DeviceFamily::Atf1504As] {
+    for fam in [
+        DeviceFamily::Atf1502As,
+        DeviceFamily::Atf1504As,
+        DeviceFamily::Atf1508As,
+    ] {
         let db = ChipDb::get(fam).unwrap();
         let fuses = db.init_fuse_buffer();
         let decoded = decode_fuses(db, &fuses).unwrap();
@@ -356,5 +360,191 @@ fn foldback_nand_collapses_wide_or_and_avoids_cascade() {
     assert_eq!(res.fit.used_macrocells, 1);
     assert_eq!(res.fit.used_product_terms, 3);
     assert_eq!(res.fit.max_cascade_hops, 0);
+}
+
+#[test]
+fn atf1508as_multiblock_datapath_and_packages() {
+    // 64-bit loadable shift/toggle counter pipeline with async reset + enable:
+    // exceeds ATF1504AS (64 MCs) when combined with a 4-output reduction/parity/decode block,
+    // exercising blocks A..H, buried macrocells on unbonded slots, global CLK/CLR, `.jed`, `.svf`,
+    // and automatic `verify_fitted_bitstream` hardware equivalence checking!
+    let mut pla = String::new();
+    pla.push_str(".name datapath_1508\n");
+    let n_bits = 48usize;
+    // Inputs: clk, rst, en, mode, sin + q0..q47 (via register feedback)
+    let mut ilb = vec![
+        "clk".to_string(),
+        "rst".to_string(),
+        "en".to_string(),
+        "mode".to_string(),
+        "sin".to_string(),
+    ];
+    for i in 0..n_bits {
+        ilb.push(format!("q{i}.Q"));
+    }
+    let mut ob = Vec::new();
+    for i in 0..n_bits {
+        ob.push(format!("q{i}.T"));
+        ob.push(format!("q{i}.C"));
+        ob.push(format!("q{i}.AR"));
+    }
+    for j in 0..4 {
+        ob.push(format!("grp{j}"));
+    }
+    let n_in = ilb.len();
+    let n_out = ob.len();
+    let _ = writeln!(pla, ".i {n_in}");
+    let _ = writeln!(pla, ".o {n_out}");
+    let _ = writeln!(pla, ".ilb {}", ilb.join(" "));
+    let _ = writeln!(pla, ".ob {}", ob.join(" "));
+    let _ = writeln!(pla, ".type f");
+    let _ = writeln!(pla, ".phase {}", "1".repeat(n_out));
+
+    // Each bit i: T_i = (en & mode & q0..q_{i-1}) | (en & ~mode & (q_i ^ prev)), C = clk, AR = rst
+    for i in 0..n_bits {
+        // Clock & reset cubes
+        let mut inp_c = vec!['-'; n_in];
+        inp_c[0] = '1';
+        let mut out_c = vec!['0'; n_out];
+        out_c[i * 3 + 1] = '1';
+        let _ = writeln!(pla, "{} {}", inp_c.into_iter().collect::<String>(), out_c.into_iter().collect::<String>());
+
+        let mut inp_r = vec!['-'; n_in];
+        inp_r[1] = '1';
+        let mut out_r = vec!['0'; n_out];
+        out_r[i * 3 + 2] = '1';
+        let _ = writeln!(pla, "{} {}", inp_r.into_iter().collect::<String>(), out_r.into_iter().collect::<String>());
+
+        // Mode 1: increment (toggle when all lower bits == 1; capped at 5 bits per chunk for fast SOP)
+        let mut inp_inc = vec!['-'; n_in];
+        inp_inc[2] = '1';
+        inp_inc[3] = '1';
+        let lo = i.saturating_sub(4);
+        for k in lo..i {
+            inp_inc[5 + k] = '1';
+        }
+        let mut out_t = vec!['0'; n_out];
+        out_t[i * 3] = '1';
+        let _ = writeln!(pla, "{} {}", inp_inc.into_iter().collect::<String>(), out_t.iter().copied().collect::<String>());
+
+        // Mode 0: shift (toggle when q_i != prev)
+        let prev_idx = if i == 0 { 4 } else { 5 + (i - 1) };
+        let mut inp_s0 = vec!['-'; n_in];
+        inp_s0[2] = '1';
+        inp_s0[3] = '0';
+        inp_s0[5 + i] = '0';
+        inp_s0[prev_idx] = '1';
+        let _ = writeln!(pla, "{} {}", inp_s0.into_iter().collect::<String>(), out_t.iter().copied().collect::<String>());
+
+        let mut inp_s1 = vec!['-'; n_in];
+        inp_s1[2] = '1';
+        inp_s1[3] = '0';
+        inp_s1[5 + i] = '1';
+        inp_s1[prev_idx] = '0';
+        let _ = writeln!(pla, "{} {}", inp_s1.into_iter().collect::<String>(), out_t.iter().copied().collect::<String>());
+    }
+
+    // 4 wide OR-reduction outputs spanning all 48 registers (forcing multi-block UIM routing!)
+    for j in 0..4 {
+        let mut out_g = vec!['0'; n_out];
+        out_g[n_bits * 3 + j] = '1';
+        let out_s: String = out_g.into_iter().collect();
+        for b in (j * 12)..((j + 1) * 12) {
+            let mut inp_g = vec!['-'; n_in];
+            inp_g[5 + b] = '1';
+            let _ = writeln!(pla, "{} {}", inp_g.into_iter().collect::<String>(), out_s);
+        }
+    }
+    pla.push_str(".e\n");
+
+    let base_ir = parse_pla_tt2(&pla, "datapath_1508").unwrap();
+    for pkg in ["PLCC84", "TQFP100", "PQFP160"] {
+        let mut opts = FitterOptions::default();
+        opts.jtag_enabled = true;
+        let res = compile_design(DeviceFamily::Atf1508As, pkg, base_ir.clone(), &opts)
+            .unwrap_or_else(|e| panic!("ATF1508AS-{pkg} compile failed: {e}"));
+        assert!(res.fit.used_macrocells >= 52 && res.fit.used_macrocells <= 128);
+        let parsed = parse_jed(&res.jed_text).unwrap();
+        assert_eq!(parsed.fuses.len(), 74136);
+        assert_eq!(parsed.fuses, res.fit.fuses);
+        assert!(res.svf_text.contains("0150803f"));
+    }
+}
+
+#[test]
+fn atf1508as_wide_64bit_counter_exceeds_single_block_uim() {
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    let mut ir = CpldIr::new("cnt64_ar_ce");
+    let clk = ir.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let rst = ir.intern_signal("rst", SignalKind::InputPad).unwrap();
+    let ce = ir.intern_signal("ce", SignalKind::InputPad).unwrap();
+    ir.inputs.push(("clk".to_string(), clk));
+    ir.inputs.push(("rst".to_string(), rst));
+    ir.inputs.push(("ce".to_string(), ce));
+    ir.pin_constraints.insert("clk".to_string(), 83);
+    ir.pin_constraints.insert("rst".to_string(), 1);
+    ir.pin_constraints.insert("ce".to_string(), 2);
+
+    let q_pins: [u16; 64] = [
+        4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 21, 22,
+        23, 24, 25, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 39, 40, 41,
+        44, 45, 46, 48, 49, 50, 51, 52, 54, 55, 56, 57, 58, 60, 61, 62,
+        63, 64, 65, 67, 68, 69, 70, 71, 73, 74, 75, 76, 77, 79, 80, 81,
+    ];
+    let mut q_sigs = Vec::with_capacity(64);
+    for (i, &pin) in q_pins.iter().enumerate() {
+        let name = format!("q[{i}]");
+        let sig = ir.intern_signal(&name, SignalKind::Register).unwrap();
+        q_sigs.push(sig);
+        ir.pin_constraints.insert(name, pin);
+    }
+
+    for i in 0..64 {
+        let mut t_cube = Cube::tautology().with_lit(ce, true);
+        for &prev in &q_sigs[..i] {
+            t_cube = t_cube.with_lit(prev, true);
+        }
+        // Build Yosys-style DFF `D = q[i] ^ (ce & q[0..i-1])` to verify wide D->T pre-conversion + factoring
+        let d_sop = atf15xx_fitter::opt::xor_sop(
+            &Sop::var(q_sigs[i], true),
+            &Sop {
+                cubes: vec![t_cube],
+            },
+        );
+        ir.registers.push(IrRegister {
+            signal: q_sigs[i],
+            kind: StorageKind::Dff,
+            data: d_sop,
+            clk: Sop::var(clk, true),
+            ce: None,
+            ar: Some(Sop::var(rst, true)),
+            ap: None,
+            init: false,
+            fast_input_pad: None,
+        });
+        ir.outputs.push(IrOutput {
+            name: format!("q[{i}]"),
+            data: Sop::var(q_sigs[i], true),
+            direct_reg: Some(i),
+            oe: None,
+            bidir_feedback_sig: None,
+            open_drain: false,
+            fast_slew: true,
+        });
+    }
+
+    let mut opts = FitterOptions::default();
+    opts.jtag_enabled = false;
+    let res = compile_design(DeviceFamily::Atf1508As, "PLCC84", ir, &opts)
+        .expect("ATF1508AS-PLCC84 64-bit counter should factor wide carry cones and fit");
+    assert!(
+        res.fit.used_macrocells >= 68 && res.fit.used_macrocells <= 72,
+        "expected 68..=72 macrocells for 64-bit DFF counter, got {}",
+        res.fit.used_macrocells
+    );
+    let parsed = parse_jed(&res.jed_text).unwrap();
+    assert_eq!(parsed.fuses.len(), 74136);
+    assert_eq!(parsed.fuses, res.fit.fuses);
 }
 

@@ -6,7 +6,7 @@ pub mod uim;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::chipdb::{ChipDb, SignalSource};
-use crate::ir::{CpldIr, Cube, FitterOptions, IrNode, PreassignMode, SignalKind, Sop, StorageKind};
+use crate::ir::{CpldIr, Cube, FitterOptions, IrNode, PreassignMode, SignalKind, Sop, StorageKind, VarMask};
 use crate::opt::synthesize_comb_cone;
 use crate::pack::{ClearSource, ClockSource, OeSource, PackedUnit, pack_design};
 use crate::pnr::uim::route_block_uim;
@@ -87,15 +87,14 @@ fn legalize_locked_cascades(
         let Some(mc_idx) = out_locked_mc[oidx] else {
             continue;
         };
-        // Count maximum contiguous free upstream macrocells in the same 8-MC half-block
+        // Count maximum contiguous free upstream macrocells in the same 8-MC half-block.
+        // Note: JTAG-reserved pads (`oe_mux = GND`) leave their macrocells available for buried/cascade logic!
         let half_start = (mc_idx / 8) * 8;
         let mut max_donors = 0usize;
         let mut cursor = mc_idx;
         while cursor > half_start {
             let prev = cursor - 1;
-            if locked_out_mcs.contains(&prev)
-                || (options.jtag_enabled && db.is_jtag_pad(&db.macrocells[prev].pad))
-            {
+            if locked_out_mcs.contains(&prev) {
                 break;
             }
             max_donors += 1;
@@ -105,7 +104,29 @@ fn legalize_locked_cascades(
         if let Some(reg_idx) = ir.outputs[oidx].direct_reg {
             let reg = &ir.registers[reg_idx];
             let cone = crate::opt::synthesize_reg_cone(reg.kind, reg.signal, &reg.data);
-            let local_cap = 3usize; // conservative when controls present
+            let mut local_cap = 5usize;
+            if cone.xor_pt2_cube.is_some() {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            if reg.ce.is_some() || reg.clk.cubes.first().map(|c| c.literal_count() > 1).unwrap_or(false) {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            if reg.ap.is_some() || ir.outputs[oidx].oe.is_some() {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            // Note: single-input AR on pin 1 (R) uses GCLR (`0` PTs); only non-pin-1 AR reserves PT3
+            if let Some(ref ar_s) = reg.ar {
+                let is_pin_r = ar_s.cubes.len() == 1
+                    && ar_s.cubes[0].literal_count() == 1
+                    && ir
+                        .pin_constraints
+                        .get(&ir.signals[ar_s.cubes[0].used_vars_mask().first_var().unwrap_or(0)].name)
+                        .and_then(|&p| db.pin_to_pad(package, p))
+                        == Some("R");
+                if !is_pin_r {
+                    local_cap = local_cap.saturating_sub(1);
+                }
+            }
             let max_cubes = local_cap + max_donors * 5;
             if cone.sum_cubes.len() > max_cubes && reg.kind == StorageKind::Dff {
                 // Factor D into a movable buried CombNode (`D = helper_node`, 1 cube!)
@@ -119,24 +140,113 @@ fn legalize_locked_cascades(
                 ir.registers[reg_idx].data = Sop::var(sig_id, true);
             }
         } else {
-            let cone = synthesize_comb_cone(&ir.outputs[oidx].data);
-            let local_cap = 4usize;
+            // Look through single-literal `IrNode` wrapper if `out.data` was split for output feedback sharing
+            let mut target_node_idx: Option<usize> = None;
+            if ir.outputs[oidx].data.cubes.len() == 1
+                && ir.outputs[oidx].data.cubes[0].literal_count() == 1
+                && ir.outputs[oidx].data.cubes[0].neg.is_empty()
+            {
+                let ref_sig = ir.outputs[oidx].data.cubes[0].pos.first_var().unwrap();
+                target_node_idx = ir.nodes.iter().position(|n| n.signal == ref_sig);
+            }
+
+            let target_sop = if let Some(nidx) = target_node_idx {
+                ir.nodes[nidx].expr.clone()
+            } else {
+                ir.outputs[oidx].data.clone()
+            };
+
+            let cone = synthesize_comb_cone(&target_sop);
+            let mut local_cap = 5usize;
+            if cone.xor_pt2_cube.is_some() {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            if ir.outputs[oidx].oe.is_some() {
+                local_cap = local_cap.saturating_sub(1);
+            }
             let max_cubes = local_cap + max_donors * 5;
-            if cone.sum_cubes.len() > max_cubes {
-                // Factor excess cubes of active-high data into a movable buried CombNode
-                let min_d = crate::opt::minimize_sop(&ir.outputs[oidx].data);
-                if min_d.cubes.len() > 3 {
-                    let keep = min_d.cubes[..2].to_vec();
-                    let spill = min_d.cubes[2..].to_vec();
-                    let helper_name = format!("$cas_o_{oidx}_{}", ir.signals.len());
-                    let sig_id = ir.intern_signal(&helper_name, SignalKind::CombNode)?;
-                    ir.nodes.push(IrNode {
-                        signal: sig_id,
-                        expr: Sop { cubes: spill },
-                    });
-                    let mut new_cubes = keep;
-                    new_cubes.push(Cube::tautology().with_lit(sig_id, true));
-                    ir.outputs[oidx].data = Sop { cubes: new_cubes };
+            // Account for self-PT1 Foldback NAND prefix compression before spilling
+            let fits_with_foldback = if local_cap >= 2 && cone.sum_cubes.len() > max_cubes {
+                let mut best_grp = 0usize;
+                for c in &cone.sum_cubes {
+                    let mut vars = c.used_vars_mask();
+                    while let Some(v) = vars.pop_first() {
+                        let bit = VarMask::bit(v);
+                        let p = Cube {
+                            pos: c.pos & !bit,
+                            neg: c.neg & !bit,
+                        };
+                        let pu = p.used_vars_mask();
+                        let mut seen = VarMask::ZERO;
+                        let mut cnt = 0usize;
+                        for cand in &cone.sum_cubes {
+                            if (cand.pos & p.pos) == p.pos && (cand.neg & p.neg) == p.neg {
+                                let ex = cand.used_vars_mask() & !pu;
+                                if ex.count_ones() == 1 && (seen & ex).is_empty() {
+                                    seen |= ex;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        best_grp = best_grp.max(cnt);
+                    }
+                }
+                best_grp >= 3 && (cone.sum_cubes.len() - best_grp + 1) <= (max_cubes - 1)
+            } else {
+                false
+            };
+
+            if cone.sum_cubes.len() > max_cubes && !fits_with_foldback {
+                // Keep as many cubes as possible on `mc_idx` (+ its free upstream cascade donors),
+                // and spill only the excess into optimal 1..4-MC (5..20-PT) buried CombNodes!
+                let mut cur_cubes = cone.sum_cubes.clone();
+                let mut c_idx = 0usize;
+                while cur_cubes.len() > max_cubes {
+                    let excess = cur_cubes.len() - max_cubes;
+                    let target_sz = if excess <= 4 {
+                        excess + 1
+                    } else if excess <= 9 {
+                        (excess + 1).min(10)
+                    } else if excess <= 14 {
+                        (excess + 1).min(15)
+                    } else {
+                        20
+                    };
+                    let chunk_sz = target_sz.min(cur_cubes.len() - 1);
+                    let spill_chunk: Vec<Cube> = cur_cubes.drain(..chunk_sz).collect();
+                    let helper_sig = if let Some(existing) = ir
+                        .nodes
+                        .iter()
+                        .find(|n| n.expr.cubes == spill_chunk)
+                        .map(|n| n.signal)
+                    {
+                        existing
+                    } else {
+                        let helper_name = format!("$cas_o_{oidx}_{c_idx}_{}", ir.signals.len());
+                        c_idx += 1;
+                        let sig_id = ir.intern_signal(&helper_name, SignalKind::CombNode)?;
+                        ir.nodes.push(IrNode {
+                            signal: sig_id,
+                            expr: Sop { cubes: spill_chunk },
+                        });
+                        sig_id
+                    };
+                    cur_cubes.push(Cube::tautology().with_lit(helper_sig, true));
+                }
+                let rebuilt = if cone.xor_invert_on {
+                    Sop { cubes: cur_cubes }
+                } else {
+                    crate::opt::complement_sop(&Sop { cubes: cur_cubes })
+                };
+                let final_sop = if let Some(xc) = cone.xor_pt2_cube {
+                    crate::opt::xor_sop(&rebuilt, &Sop { cubes: vec![xc] })
+                } else {
+                    rebuilt
+                };
+                if let Some(nidx) = target_node_idx {
+                    ir.nodes[nidx].expr = final_sop;
+                } else {
+                    ir.outputs[oidx].data = final_sop;
                 }
             }
         }
@@ -165,8 +275,27 @@ pub fn fit_design(
 
     legalize_locked_cascades(db, &package, ir, options)?;
 
+    // Identify inputs guaranteed to land on GCLK (`C1`, `C2`, `CLK3`) and GCLR (`R`) pads
+    let mut guaranteed_gclks: BTreeSet<usize> = BTreeSet::new();
+    let mut guaranteed_gclr: Option<usize> = None;
+    let clk3_pad_ref = db.specials.get("CLK3").map(|s| s.as_str());
+    for (in_name, sig_id) in &ir.inputs {
+        if options.preassign != PreassignMode::Ignore {
+            if let Some(&pin) = ir.pin_constraints.get(in_name) {
+                if let Some(pad) = db.pin_to_pad(&package, pin) {
+                    if pad == "C1" || pad == "C2" || Some(pad) == clk3_pad_ref {
+                        guaranteed_gclks.insert(*sig_id);
+                    }
+                    if pad == "R" && guaranteed_gclr.is_none() {
+                        guaranteed_gclr = Some(*sig_id);
+                    }
+                }
+            }
+        }
+    }
+
     let n_mcs = db.macrocells.len();
-    let units = pack_design(ir, n_mcs)?;
+    let units = pack_design(ir, n_mcs, &guaranteed_gclks, guaranteed_gclr)?;
     let pkg_map = &db.packages[&package];
 
     // Identify bonded pads in this package
@@ -433,28 +562,72 @@ pub fn fit_design(
 
     for uid in unlocked_ids {
         let u = &units[uid];
-        let mut placed = None;
-        // Prefer blocks that already share signals with this unit (locality seed)
-        let mut candidate_mcs: Vec<usize> = (0..n_mcs).collect();
-        candidate_mcs.sort_by_key(|&mc_idx| {
-            // Prefer macrocells whose pad is NOT yet used as I/O if this is buried, so input pins stay flexible,
-            // EXCEPT if outputs still need bonded pins, save bonded pins for outputs (outputs are already placed first!)
-            let pad = &db.macrocells[mc_idx].pad;
-            let unbonded_bonus = if u.output_idx.is_none() && !bonded_pads.contains(pad) {
-                0usize
-            } else {
-                1usize
-            };
-            (unbonded_bonus, mc_idx)
-        });
+        let donors = u.required_cascade_donors();
+        let width = donors + 1;
+        let u_mask = u.uim_signal_mask();
 
-        for mc_idx in candidate_mcs {
-            if can_place_unit_at(u, mc_idx, &mc_owner, &pad_used_for_io, None) {
-                placed = Some(mc_idx);
-                break;
+        // Precompute current per-block signal mask for affinity clustering
+        let mut block_sig_masks = vec![VarMask::ZERO; db.blocks.len()];
+        for other in &units {
+            if let Some(m_idx) = unit_mc[other.id] {
+                let b_idx = db.macrocells[m_idx].block_idx;
+                block_sig_masks[b_idx] |= other.uim_signal_mask();
+                if let Some(fb) = other.fb_signal {
+                    block_sig_masks[b_idx].set(fb, true);
+                }
             }
         }
-        let Some(mc_idx) = placed else {
+
+        // Compute contiguous free run length and boundary distance inside each 8-MC half-block
+        let half_block_fit = |mc_idx: usize| -> (usize, usize) {
+            let h_start = (mc_idx / 8) * 8;
+            let h_end = h_start + 8;
+            let mut lo = mc_idx - donors;
+            while lo > h_start && mc_owner[lo - 1].is_none() {
+                lo -= 1;
+            }
+            let mut hi = mc_idx;
+            while hi + 1 < h_end && mc_owner[hi + 1].is_none() {
+                hi += 1;
+            }
+            let run_len = hi - lo + 1;
+            // Distance from either end of the free run (`0` = flush against wall, avoids splitting free spans!)
+            let gap_left = (mc_idx - donors) - lo;
+            let gap_right = hi - mc_idx;
+            (run_len, gap_left.min(gap_right))
+        };
+
+        let mut candidate_mcs: Vec<usize> = (0..n_mcs)
+            .filter(|&mc_idx| can_place_unit_at(u, mc_idx, &mc_owner, &pad_used_for_io, None))
+            .collect();
+        candidate_mcs.sort_by_key(|&mc_idx| {
+            let pad = &db.macrocells[mc_idx].pad;
+            // For buried units: prefer unbonded MCs (0), then JTAG-reserved MCs (1, already unavailable for user I/O),
+            // then regular bonded MCs (2) so user pins remain free for unconstrained inputs!
+            let pad_tier = if u.output_idx.is_none() {
+                if !bonded_pads.contains(pad) {
+                    0usize
+                } else if options.jtag_enabled && db.is_jtag_pad(pad) {
+                    1usize
+                } else {
+                    2usize
+                }
+            } else {
+                0usize
+            };
+            let (run_len, wall_gap) = half_block_fit(mc_idx);
+            let b_idx = db.macrocells[mc_idx].block_idx;
+            let shared = (block_sig_masks[b_idx] & u_mask).count_ones() as usize;
+            (
+                wall_gap > 0, // strongly avoid splitting contiguous free spans in the middle!
+                pad_tier,
+                run_len.saturating_sub(width), // best-fit contiguous half-block bin packing
+                std::cmp::Reverse(shared),     // signal locality with block
+                mc_idx,
+            )
+        });
+
+        let Some(mc_idx) = candidate_mcs.into_iter().next() else {
             return Err(format!(
                 "design does not fit in {:?} ({package}): could not place '{}' (needs {} + 1 macrocells)",
                 db.family,
@@ -465,20 +638,58 @@ pub fn fit_design(
         if u.output_idx.is_some() {
             pad_used_for_io.insert(db.macrocells[mc_idx].pad.clone());
         }
-        let donors = u.required_cascade_donors();
         for d in 0..=donors {
             mc_owner[mc_idx - d] = Some(uid);
         }
         unit_mc[uid] = Some(mc_idx);
     }
 
-    // Place remaining unconstrained primary inputs onto free bonded pads (dedicated pads first, then macrocell pads
-    // with widest UIM reach across blocks!)
-    let mut movable_inputs: Vec<String> = Vec::new();
-    for (in_name, _) in &ir.inputs {
-        if input_pads.contains_key(in_name) {
-            continue;
+    // Identify global-candidate unconstrained input signal roles (clock -> C1/C2/CLK3, clear -> R, OE -> E1)
+    let mut clk_input_sigs = BTreeSet::new();
+    let mut clr_input_sigs = BTreeSet::new();
+    let mut oe_input_sigs = BTreeSet::new();
+    for u in &units {
+        if let Some(ClockSource::CandidateGlobal { sig_id, .. }) = u.clk {
+            clk_input_sigs.insert(sig_id);
         }
+        if let ClearSource::CandidateGlobal { sig_id, .. } = u.ar {
+            clr_input_sigs.insert(sig_id);
+        }
+        if let OeSource::CandidateGlobal { sig_id, .. } = u.oe {
+            oe_input_sigs.insert(sig_id);
+        }
+        if let Some(ref co) = u.copacked_reg {
+            if let ClockSource::CandidateGlobal { sig_id, .. } = co.clk {
+                clk_input_sigs.insert(sig_id);
+            }
+            if let ClearSource::CandidateGlobal { sig_id, .. } = co.ar {
+                clr_input_sigs.insert(sig_id);
+            }
+        }
+    }
+
+    // Place remaining unconstrained primary inputs onto free bonded pads (matching clocks/clears/OEs to dedicated global pads first!)
+    let mut unconstrained_inputs: Vec<(String, usize)> = ir
+        .inputs
+        .iter()
+        .filter(|(in_name, _)| !input_pads.contains_key(in_name))
+        .cloned()
+        .collect();
+    unconstrained_inputs.sort_by_key(|(_, s)| {
+        let role_prio = if clk_input_sigs.contains(s) {
+            0usize
+        } else if clr_input_sigs.contains(s) {
+            1usize
+        } else if oe_input_sigs.contains(s) {
+            2usize
+        } else {
+            3usize
+        };
+        (role_prio, *s)
+    });
+
+    let mut movable_inputs: Vec<String> = Vec::new();
+    for (in_name, sig_id) in unconstrained_inputs {
         movable_inputs.push(in_name.clone());
         let mut candidates: Vec<String> = dedicated_pads
             .iter()
@@ -491,15 +702,25 @@ pub fn fit_design(
                     .filter(|p| bonded_pads.contains(p) && !pad_used_for_io.contains(p)),
             )
             .collect();
-        // Sort by total UIM mux fan-out across all blocks descending (maximizes UIM routability!)
         candidates.sort_by_key(|p| {
+            let global_bonus = if clk_input_sigs.contains(&sig_id)
+                && (p == "C1" || p == "C2" || clk3_pad.as_deref() == Some(p.as_str()))
+            {
+                0usize
+            } else if clr_input_sigs.contains(&sig_id) && p == "R" {
+                0usize
+            } else if oe_input_sigs.contains(&sig_id) && p == "E1" {
+                0usize
+            } else {
+                1usize
+            };
             let src = SignalSource::Pad(p.clone());
             let reach: u32 = db
                 .blocks
                 .iter()
                 .map(|b| b.source_uim_mask.get(&src).copied().unwrap_or(0).count_ones())
                 .sum();
-            std::cmp::Reverse(reach)
+            (global_bonus, std::cmp::Reverse(reach))
         });
         let Some(chosen) = candidates.into_iter().next() else {
             return Err(format!(
@@ -507,7 +728,7 @@ pub fn fit_design(
             ));
         };
         pad_used_for_io.insert(chosen.clone());
-        input_pads.insert(in_name.clone(), chosen);
+        input_pads.insert(in_name, chosen);
     }
 
     // Helper mapping every `CpldIr` signal ID to its current `SignalSource`
@@ -540,26 +761,33 @@ pub fn fit_design(
         map
     };
 
-    // Evaluate UIM routing cost: `(unrouted_signals_penalty, total_uim_switches_used)`
+    // Evaluate placement QoR: `(unrouted_uim_signals, active_blocks * 16 + total_uim_switches * 2 + cross_block_fb)`
     let evaluate_placement = |u_mc: &[Option<usize>],
                               in_pads: &BTreeMap<String, String>|
      -> (usize, usize, Vec<Result<BTreeMap<usize, SignalSource>, Vec<SignalSource>>>) {
         let sig_srcs = build_sig_sources(u_mc, in_pads);
         let mut block_req: Vec<BTreeSet<SignalSource>> = vec![BTreeSet::new(); db.blocks.len()];
+        let mut block_active = vec![false; db.blocks.len()];
+        let mut cross_block_fb = 0usize;
         for u in &units {
             let Some(mc_idx) = u_mc[u.id] else {
                 continue;
             };
             let b_idx = db.macrocells[mc_idx].block_idx;
+            block_active[b_idx] = true;
             let mut m = u.uim_signal_mask();
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
+            while let Some(s) = m.pop_first() {
                 if let Some(ref src) = sig_srcs[s] {
+                    if let SignalSource::MacrocellFb(prod_mc) = src {
+                        if db.macrocells[*prod_mc].block_idx != b_idx {
+                            cross_block_fb += 1;
+                        }
+                    }
                     block_req[b_idx].insert(src.clone());
                 }
             }
         }
+        let active_blocks = block_active.into_iter().filter(|&a| a).count();
         let mut unrouted = 0usize;
         let mut uim_used = 0usize;
         let mut results = Vec::with_capacity(db.blocks.len());
@@ -576,11 +804,11 @@ pub fn fit_design(
                 }
             }
         }
-        (unrouted, uim_used, results)
+        (unrouted, active_blocks * 16 + uim_used * 2 + cross_block_fb, results)
     };
 
     // 4. Joint Placement + Sparse-UIM Simulated Annealing Optimizer
-    // Minimizes UIM routing conflicts to 0 AND minimizes total UIM switches / cross-block fan-in!
+    // Minimizes UIM routing conflicts to 0 AND minimizes total UIM switches, active blocks, and cross-block feedback!
     let movable_units: Vec<usize> = units
         .iter()
         .filter(|u| unit_mc[u.id].is_some() && unit_locked_mc[u.id].is_none())
@@ -590,6 +818,7 @@ pub fn fit_design(
     let (mut best_unrouted, mut best_uim_used, _) = evaluate_placement(&unit_mc, &input_pads);
     let mut best_unit_mc = unit_mc.clone();
     let mut best_input_pads = input_pads.clone();
+    let mut best_pad_used_for_io = pad_used_for_io.clone();
 
     if (!movable_units.is_empty() || !movable_inputs.is_empty())
         && (best_unrouted > 0 || db.blocks.len() > 1)
@@ -597,15 +826,17 @@ pub fn fit_design(
         let mut rng = Rng64(0x5150_2408_BEEF_CAFE);
         let mut cur_unrouted = best_unrouted;
         let mut cur_uim = best_uim_used;
-        let mut temp = 25.0f64;
-        let max_iters = if best_unrouted > 0 { 4000 } else { 800 };
+        let mut temp = 48.0f64;
+        let max_iters = 24_000;
+        let all_bonded: Vec<String> = bonded_pads.iter().cloned().collect();
 
         for step in 0..max_iters {
-            if step % 100 == 0 {
-                temp *= 0.88;
+            if step % 250 == 0 {
+                temp = (temp * 0.90).max(0.15);
             }
-            if best_unrouted == 0 && step >= 800 {
-                break;
+            // Multi-reheat schedule to escape local minima across block partitions
+            if step == 8_000 || step == 16_000 {
+                temp = 18.0;
             }
 
             let do_unit_move = !movable_units.is_empty()
@@ -617,11 +848,11 @@ pub fn fit_design(
                 let old_mc = unit_mc[uid].unwrap();
                 let donors = u.required_cascade_donors();
                 let target_mc = rng.next_usize(n_mcs);
-                if target_mc == old_mc {
+                if target_mc == old_mc || target_mc % 8 < donors {
                     continue;
                 }
 
-                // Case A: target_mc is free (and its upstream cascade window is free)
+                // Case A: target_mc (and its upstream cascade window) is free
                 let mut temp_io = pad_used_for_io.clone();
                 if u.output_idx.is_some() {
                     temp_io.remove(&db.macrocells[old_mc].pad);
@@ -637,8 +868,8 @@ pub fn fit_design(
                     unit_mc[uid] = Some(target_mc);
 
                     let (new_unr, new_uim, _) = evaluate_placement(&unit_mc, &input_pads);
-                    let old_cost = (cur_unrouted * 1000 + cur_uim) as f64;
-                    let new_cost = (new_unr * 1000 + new_uim) as f64;
+                    let old_cost = (cur_unrouted * 2000 + cur_uim) as f64;
+                    let new_cost = (new_unr * 2000 + new_uim) as f64;
                     let accept = new_cost <= old_cost
                         || ((old_cost - new_cost) / temp.max(0.2)).exp()
                             > ((rng.next_usize(1000) as f64) / 1000.0);
@@ -655,6 +886,7 @@ pub fn fit_design(
                             best_uim_used = new_uim;
                             best_unit_mc = unit_mc.clone();
                             best_input_pads = input_pads.clone();
+                            best_pad_used_for_io = pad_used_for_io.clone();
                         }
                     } else {
                         for d in 0..=donors {
@@ -665,22 +897,108 @@ pub fn fit_design(
                         }
                         unit_mc[uid] = Some(old_mc);
                     }
-                } else if donors == 0 {
-                    // Case B: 1-for-1 swap between two single-MC unlocked units of compatible I/O kind
-                    if let Some(other_uid) = mc_owner[target_mc] {
-                        if other_uid != usize::MAX
-                            && other_uid != uid
-                            && unit_locked_mc[other_uid].is_none()
-                            && units[other_uid].required_cascade_donors() == 0
-                            && u.output_idx.is_some() == units[other_uid].output_idx.is_some()
-                        {
-                            mc_owner.swap(old_mc, target_mc);
+                } else if let Some(other_uid) = mc_owner[target_mc] {
+                    // Case B: Equal-width swap (works for 0-donor AND multi-MC cascade chains, and compatible pad visibility!)
+                    if other_uid != usize::MAX
+                        && other_uid != uid
+                        && unit_mc[other_uid] == Some(target_mc)
+                        && unit_locked_mc[other_uid].is_none()
+                        && units[other_uid].required_cascade_donors() == donors
+                        && (old_mc + 1 <= target_mc - donors || target_mc + 1 <= old_mc - donors)
+                    {
+                        let other = &units[other_uid];
+                        let old_pad = &db.macrocells[old_mc].pad;
+                        let target_pad = &db.macrocells[target_mc].pad;
+                        let mut io_without_both = pad_used_for_io.clone();
+                        if u.output_idx.is_some() {
+                            io_without_both.remove(old_pad);
+                        }
+                        if other.output_idx.is_some() {
+                            io_without_both.remove(target_pad);
+                        }
+                        let u_ok = u.output_idx.is_none()
+                            || (bonded_pads.contains(target_pad) && !io_without_both.contains(target_pad));
+                        let other_ok = other.output_idx.is_none()
+                            || (bonded_pads.contains(old_pad) && !io_without_both.contains(old_pad));
+
+                        if u_ok && other_ok {
+                            for d in 0..=donors {
+                                mc_owner[old_mc - d] = Some(other_uid);
+                                mc_owner[target_mc - d] = Some(uid);
+                            }
                             unit_mc[uid] = Some(target_mc);
                             unit_mc[other_uid] = Some(old_mc);
 
                             let (new_unr, new_uim, _) = evaluate_placement(&unit_mc, &input_pads);
-                            let old_cost = (cur_unrouted * 1000 + cur_uim) as f64;
-                            let new_cost = (new_unr * 1000 + new_uim) as f64;
+                            let old_cost = (cur_unrouted * 2000 + cur_uim) as f64;
+                            let new_cost = (new_unr * 2000 + new_uim) as f64;
+                            let accept = new_cost <= old_cost
+                                || ((old_cost - new_cost) / temp.max(0.2)).exp()
+                                    > ((rng.next_usize(1000) as f64) / 1000.0);
+
+                            if accept {
+                                cur_unrouted = new_unr;
+                                cur_uim = new_uim;
+                                if u.output_idx.is_some() {
+                                    io_without_both.insert(target_pad.clone());
+                                }
+                                if other.output_idx.is_some() {
+                                    io_without_both.insert(old_pad.clone());
+                                }
+                                pad_used_for_io = io_without_both;
+                                if (new_unr, new_uim) < (best_unrouted, best_uim_used) {
+                                    best_unrouted = new_unr;
+                                    best_uim_used = new_uim;
+                                    best_unit_mc = unit_mc.clone();
+                                    best_input_pads = input_pads.clone();
+                                    best_pad_used_for_io = pad_used_for_io.clone();
+                                }
+                            } else {
+                                for d in 0..=donors {
+                                    mc_owner[old_mc - d] = Some(uid);
+                                    mc_owner[target_mc - d] = Some(other_uid);
+                                }
+                                unit_mc[uid] = Some(old_mc);
+                                unit_mc[other_uid] = Some(target_mc);
+                            }
+                        }
+                    } else if donors > 0
+                        && u.output_idx.is_none()
+                        && (old_mc < target_mc - donors || target_mc < old_mc - donors)
+                    {
+                        // Case C: Asymmetric swap of 1 buried cascade chain `[target_mc - donors ..= target_mc]`
+                        // with `<= donors + 1` unlocked single-MC buried units occupying that window!
+                        let mut victims: Vec<(usize, usize)> = Vec::new();
+                        let mut window_valid = true;
+                        for d in 0..=donors {
+                            let slot = target_mc - d;
+                            if let Some(occ) = mc_owner[slot] {
+                                if occ == usize::MAX
+                                    || unit_locked_mc[occ].is_some()
+                                    || units[occ].required_cascade_donors() != 0
+                                    || units[occ].output_idx.is_some()
+                                {
+                                    window_valid = false;
+                                    break;
+                                }
+                                victims.push((occ, slot));
+                            }
+                        }
+                        if window_valid && !victims.is_empty() {
+                            for d in 0..=donors {
+                                mc_owner[old_mc - d] = None;
+                                mc_owner[target_mc - d] = Some(uid);
+                            }
+                            unit_mc[uid] = Some(target_mc);
+                            for (idx, &(v_uid, _)) in victims.iter().enumerate() {
+                                let dst_slot = old_mc - idx;
+                                mc_owner[dst_slot] = Some(v_uid);
+                                unit_mc[v_uid] = Some(dst_slot);
+                            }
+
+                            let (new_unr, new_uim, _) = evaluate_placement(&unit_mc, &input_pads);
+                            let old_cost = (cur_unrouted * 2000 + cur_uim) as f64;
+                            let new_cost = (new_unr * 2000 + new_uim) as f64;
                             let accept = new_cost <= old_cost
                                 || ((old_cost - new_cost) / temp.max(0.2)).exp()
                                     > ((rng.next_usize(1000) as f64) / 1000.0);
@@ -693,31 +1011,46 @@ pub fn fit_design(
                                     best_uim_used = new_uim;
                                     best_unit_mc = unit_mc.clone();
                                     best_input_pads = input_pads.clone();
+                                    best_pad_used_for_io = pad_used_for_io.clone();
                                 }
                             } else {
-                                mc_owner.swap(old_mc, target_mc);
+                                for d in 0..=donors {
+                                    mc_owner[old_mc - d] = Some(uid);
+                                    mc_owner[target_mc - d] = None;
+                                }
                                 unit_mc[uid] = Some(old_mc);
-                                unit_mc[other_uid] = Some(target_mc);
+                                for &(v_uid, orig_slot) in &victims {
+                                    mc_owner[orig_slot] = Some(v_uid);
+                                    unit_mc[v_uid] = Some(orig_slot);
+                                }
                             }
                         }
                     }
                 }
             } else {
-                // Move or swap a movable input pad
-                let in_name = &movable_inputs[rng.next_usize(movable_inputs.len())];
-                let old_pad = input_pads[in_name].clone();
-                let all_bonded: Vec<&String> = bonded_pads.iter().collect();
-                let cand_pad = all_bonded[rng.next_usize(all_bonded.len())].clone();
-                if cand_pad == old_pad || (options.jtag_enabled && db.is_jtag_pad(&cand_pad)) {
-                    continue;
-                }
-                if !pad_used_for_io.contains(&cand_pad) {
-                    pad_used_for_io.remove(&old_pad);
-                    pad_used_for_io.insert(cand_pad.clone());
-                    input_pads.insert(in_name.clone(), cand_pad.clone());
+                // Move an unconstrained input to an unused bonded pad OR swap two unconstrained inputs
+                let idx_a = rng.next_usize(movable_inputs.len());
+                let in_name = movable_inputs[idx_a].clone();
+                let old_pad = input_pads[&in_name].clone();
+
+                if movable_inputs.len() >= 2 && rng.next_usize(3) == 0 {
+                    let idx_b = rng.next_usize(movable_inputs.len());
+                    if idx_a == idx_b {
+                        continue;
+                    }
+                    let other_in = movable_inputs[idx_b].clone();
+                    let other_pad = input_pads[&other_in].clone();
+                    input_pads.insert(in_name.clone(), other_pad.clone());
+                    input_pads.insert(other_in.clone(), old_pad.clone());
 
                     let (new_unr, new_uim, _) = evaluate_placement(&unit_mc, &input_pads);
-                    if (new_unr, new_uim) <= (cur_unrouted, cur_uim) {
+                    let old_cost = (cur_unrouted * 2000 + cur_uim) as f64;
+                    let new_cost = (new_unr * 2000 + new_uim) as f64;
+                    let accept = new_cost <= old_cost
+                        || ((old_cost - new_cost) / temp.max(0.2)).exp()
+                            > ((rng.next_usize(1000) as f64) / 1000.0);
+
+                    if accept {
                         cur_unrouted = new_unr;
                         cur_uim = new_uim;
                         if (new_unr, new_uim) < (best_unrouted, best_uim_used) {
@@ -725,11 +1058,44 @@ pub fn fit_design(
                             best_uim_used = new_uim;
                             best_unit_mc = unit_mc.clone();
                             best_input_pads = input_pads.clone();
+                            best_pad_used_for_io = pad_used_for_io.clone();
                         }
                     } else {
-                        pad_used_for_io.remove(&cand_pad);
-                        pad_used_for_io.insert(old_pad.clone());
-                        input_pads.insert(in_name.clone(), old_pad);
+                        input_pads.insert(in_name, old_pad);
+                        input_pads.insert(other_in, other_pad);
+                    }
+                } else {
+                    let cand_pad = all_bonded[rng.next_usize(all_bonded.len())].clone();
+                    if cand_pad == old_pad || (options.jtag_enabled && db.is_jtag_pad(&cand_pad)) {
+                        continue;
+                    }
+                    if !pad_used_for_io.contains(&cand_pad) {
+                        pad_used_for_io.remove(&old_pad);
+                        pad_used_for_io.insert(cand_pad.clone());
+                        input_pads.insert(in_name.clone(), cand_pad.clone());
+
+                        let (new_unr, new_uim, _) = evaluate_placement(&unit_mc, &input_pads);
+                        let old_cost = (cur_unrouted * 2000 + cur_uim) as f64;
+                        let new_cost = (new_unr * 2000 + new_uim) as f64;
+                        let accept = new_cost <= old_cost
+                            || ((old_cost - new_cost) / temp.max(0.2)).exp()
+                                > ((rng.next_usize(1000) as f64) / 1000.0);
+
+                        if accept {
+                            cur_unrouted = new_unr;
+                            cur_uim = new_uim;
+                            if (new_unr, new_uim) < (best_unrouted, best_uim_used) {
+                                best_unrouted = new_unr;
+                                best_uim_used = new_uim;
+                                best_unit_mc = unit_mc.clone();
+                                best_input_pads = input_pads.clone();
+                                best_pad_used_for_io = pad_used_for_io.clone();
+                            }
+                        } else {
+                            pad_used_for_io.remove(&cand_pad);
+                            pad_used_for_io.insert(old_pad.clone());
+                            input_pads.insert(in_name, old_pad);
+                        }
                     }
                 }
             }
@@ -738,6 +1104,7 @@ pub fn fit_design(
 
     unit_mc = best_unit_mc;
     input_pads = best_input_pads;
+    let _ = best_pad_used_for_io;
 
     // 5. Final Global Net Promotion (GCLK1..3, GCLR, GOE1..6) based on actual placed sources
     let sig_sources = build_sig_sources(&unit_mc, &input_pads);
@@ -842,9 +1209,7 @@ pub fn fit_design(
     let mut exact_block_reqs: Vec<BTreeSet<SignalSource>> = vec![BTreeSet::new(); db.blocks.len()];
     let add_cube_vars = |c: Cube, set: &mut BTreeSet<SignalSource>| -> Result<(), String> {
         let mut m = c.used_vars_mask();
-        while m != 0 {
-            let v = m.trailing_zeros() as usize;
-            m &= m - 1;
+        while let Some(v) = m.pop_first() {
             let src = sig_sources[v]
                 .as_ref()
                 .ok_or_else(|| format!("unplaced internal signal '{}'", ir.signals[v].name))?;
@@ -883,6 +1248,7 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             }) => {
                 if find_gclk(*sig_id, *inverted).is_none() {
                     add_cube_vars(*fallback_cube, req)?;
@@ -896,6 +1262,7 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             } => {
                 if !is_gclr(*sig_id, *inverted) {
                     add_cube_vars(*fallback_cube, req)?;
@@ -909,6 +1276,7 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             } => {
                 if find_goe(*sig_id, *inverted).is_none() {
                     add_cube_vars(*fallback_cube, req)?;
@@ -919,11 +1287,15 @@ pub fn fit_design(
         }
         if let Some(ref co) = u.copacked_reg {
             add_cube_vars(co.d_pt2_cube, req)?;
+            if let Some(ce) = co.ce_cube {
+                add_cube_vars(ce, req)?;
+            }
             match &co.clk {
                 ClockSource::CandidateGlobal {
                     sig_id,
                     inverted,
                     fallback_cube,
+                    ..
                 } => {
                     if find_gclk(*sig_id, *inverted).is_none() {
                         add_cube_vars(*fallback_cube, req)?;
@@ -936,6 +1308,7 @@ pub fn fit_design(
                     sig_id,
                     inverted,
                     fallback_cube,
+                    ..
                 } => {
                     if !is_gclr(*sig_id, *inverted) {
                         add_cube_vars(*fallback_cube, req)?;
@@ -1056,10 +1429,8 @@ pub fn fit_design(
         let mut best: Option<(Vec<usize>, Cube, Cube, u16)> = None;
         for ec in cubes {
             let mut vars = ec.cube.used_vars_mask();
-            while vars != 0 {
-                let v = vars.trailing_zeros() as usize;
-                vars &= vars - 1;
-                let bit = 1u128 << v;
+            while let Some(v) = vars.pop_first() {
+                let bit = VarMask::bit(v);
                 let prefix = Cube {
                     pos: ec.cube.pos & !bit,
                     neg: ec.cube.neg & !bit,
@@ -1069,7 +1440,7 @@ pub fn fit_design(
 
                 let mut group_indices = Vec::new();
                 let mut neg_lits_cube = Cube::tautology();
-                let mut seen_vars = 0u128;
+                let mut seen_vars = VarMask::ZERO;
 
                 for (j, cand) in cubes.iter().enumerate() {
                     if cand.flb_mask != flb_m {
@@ -1081,11 +1452,11 @@ pub fn fit_design(
                         continue;
                     }
                     let extra = cand.cube.used_vars_mask() & !p_used;
-                    if extra.count_ones() != 1 || (seen_vars & extra) != 0 {
+                    if extra.count_ones() != 1 || !(seen_vars & extra).is_empty() {
                         continue;
                     }
-                    let ev = extra.trailing_zeros() as usize;
-                    let pol = (cand.cube.pos & extra) != 0;
+                    let ev = extra.first_var().unwrap();
+                    let pol = !(cand.cube.pos & extra).is_empty();
                     seen_vars |= extra;
                     neg_lits_cube = neg_lits_cube.with_lit(ev, !pol);
                     group_indices.push(j);
@@ -1136,17 +1507,13 @@ pub fn fit_design(
             f_buf[start + block.flb_col[local_mc]] = 0;
         }
         let mut pm = cube.pos;
-        while pm != 0 {
-            let v = pm.trailing_zeros() as usize;
-            pm &= pm - 1;
+        while let Some(v) = pm.pop_first() {
             let src = sig_sources[v].as_ref().unwrap();
             let slot = src_to_slot[src];
             f_buf[start + block.uim_pos_col[slot]] = 0;
         }
         let mut nm = cube.neg;
-        while nm != 0 {
-            let v = nm.trailing_zeros() as usize;
-            nm &= nm - 1;
+        while let Some(v) = nm.pop_first() {
             let src = sig_sources[v].as_ref().unwrap();
             let slot = src_to_slot[src];
             f_buf[start + block.uim_neg_col[slot]] = 0;
@@ -1248,6 +1615,7 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             } => {
                 if is_gclr(*sig_id, *inverted) {
                     set_mc_opt(&mut fuses, mc_idx, "pt3_mux", "sum")?;
@@ -1283,17 +1651,28 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             }) => {
                 if let Some(g_idx) = find_gclk(*sig_id, *inverted) {
                     set_mc_opt(&mut fuses, mc_idx, "gclk_mux", &format!("GCLK{}", g_idx + 1))?;
                     set_mc_opt(&mut fuses, mc_idx, "pt4_func", "ce")?;
-                    if let Some(ce_c) = u.ce_cube {
+                    let eff_ce = u
+                        .copacked_reg
+                        .as_ref()
+                        .and_then(|co| co.ce_cube)
+                        .or(u.ce_cube);
+                    if let Some(ce_c) = eff_ce {
                         pt_is_sum[3] = false;
                         pt_assigned[3] = Some(ce_c);
                         set_mc_opt(&mut fuses, mc_idx, "pt4_mux", "clk_ce")?;
                     } else {
                         set_mc_opt(&mut fuses, mc_idx, "pt4_mux", "sum")?;
                     }
+                } else if u.copacked_reg.as_ref().and_then(|co| co.ce_cube).is_some() {
+                    return Err(format!(
+                        "co-packed register on MC{} requires a GCLK network to use PT4 for CE",
+                        mc_idx + 1
+                    ));
                 } else {
                     uses_array_clock = true;
                     pt_is_sum[3] = false;
@@ -1324,6 +1703,7 @@ pub fn fit_design(
                 sig_id,
                 inverted,
                 fallback_cube,
+                ..
             } => {
                 if let Some(goe_idx) = find_goe(*sig_id, *inverted) {
                     set_mc_opt(&mut fuses, mc_idx, "oe_mux", &format!("GOE{}", goe_idx + 1))?;

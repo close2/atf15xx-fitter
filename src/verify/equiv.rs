@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::chipdb::ChipDb;
-use crate::ir::{CpldIr, SignalKind, StorageKind};
+use crate::ir::{CpldIr, SignalKind, StorageKind, VarMask};
 use crate::pnr::FitResult;
 use crate::verify::decode::{ChipSimState, decode_fuses};
 
@@ -20,23 +20,21 @@ impl XorShift64 {
         x
     }
 
-    fn next_u128(&mut self) -> u128 {
-        ((self.next() as u128) << 64) | (self.next() as u128)
+    fn next_varmask(&mut self) -> VarMask {
+        let lo = ((self.next() as u128) << 64) | (self.next() as u128);
+        let hi = ((self.next() as u128) << 64) | (self.next() as u128);
+        VarMask([lo, hi])
     }
 }
 
 /// Evaluate `CpldIr` combinational nodes, output pins, and next-state register inputs
 /// for a given assignment to primary inputs and registers.
-fn eval_ir(ir: &CpldIr, mut sig_bits: u128) -> Result<(u128, Vec<Option<bool>>, Vec<(bool, bool, bool, bool, bool)>), String> {
+fn eval_ir(ir: &CpldIr, mut sig_bits: VarMask) -> Result<(VarMask, Vec<Option<bool>>, Vec<(bool, bool, bool, bool, bool)>), String> {
     // Relax intermediate CombNodes to fixed point
     for _ in 0..(ir.nodes.len() + 2) {
         let prev = sig_bits;
         for node in &ir.nodes {
-            if node.expr.eval(sig_bits) {
-                sig_bits |= 1u128 << node.signal;
-            } else {
-                sig_bits &= !(1u128 << node.signal);
-            }
+            sig_bits.set(node.signal, node.expr.eval(sig_bits));
         }
         // Update bidirectional pad readbacks if an output is actively driving its own pad
         for out in &ir.outputs {
@@ -50,11 +48,7 @@ fn eval_ir(ir: &CpldIr, mut sig_bits: u128) -> Result<(u128, Vec<Option<bool>>, 
                 };
                 if actively_driving {
                     let driven_v = if out.open_drain { false } else { data_v };
-                    if driven_v {
-                        sig_bits |= 1u128 << fb_sig;
-                    } else {
-                        sig_bits &= !(1u128 << fb_sig);
-                    }
+                    sig_bits.set(fb_sig, driven_v);
                 }
             }
         }
@@ -81,7 +75,7 @@ fn eval_ir(ir: &CpldIr, mut sig_bits: u128) -> Result<(u128, Vec<Option<bool>>, 
     let mut reg_evals = Vec::with_capacity(ir.registers.len());
     for reg in &ir.registers {
         let raw_d = reg.data.eval(sig_bits);
-        let cur_q = ((sig_bits >> reg.signal) & 1) != 0;
+        let cur_q = sig_bits.contains(reg.signal);
         let eff_d = match reg.kind {
             StorageKind::Dff | StorageKind::Latch => raw_d,
             StorageKind::Tff => raw_d ^ cur_q,
@@ -147,28 +141,28 @@ pub fn verify_fitted_bitstream(
     let mut rng = XorShift64(0xA7F1_5024_1508_CAFE);
 
     for vec_idx in 0..total_vecs {
-        let sample_bits: u128 = if exhaustive {
-            vec_idx as u128
+        let sample_bits: VarMask = if exhaustive {
+            VarMask([vec_idx as u128, 0])
         } else if vec_idx == 0 {
-            0
+            VarMask::ZERO
         } else if vec_idx == 1 {
-            u128::MAX
+            VarMask::MAX
         } else if vec_idx - 2 < num_free {
-            1u128 << (vec_idx - 2)
+            VarMask::bit(vec_idx - 2)
         } else {
-            rng.next_u128()
+            rng.next_varmask()
         };
 
-        let mut sig_bits: u128 = 0;
+        let mut sig_bits = VarMask::ZERO;
         let mut ext_pads: BTreeMap<String, bool> = BTreeMap::new();
         let mut sim_state = ChipSimState {
             ff_q: vec![false; db.macrocells.len()],
         };
 
         for (bit_pos, (sig_id, pad_opt, mc_opt)) in free_vars.iter().enumerate() {
-            let val = ((sample_bits >> bit_pos) & 1) != 0;
+            let val = sample_bits.contains(bit_pos);
             if val {
-                sig_bits |= 1u128 << *sig_id;
+                sig_bits.set(*sig_id, true);
             }
             if let Some(pad) = pad_opt {
                 ext_pads.insert(pad.clone(), val);

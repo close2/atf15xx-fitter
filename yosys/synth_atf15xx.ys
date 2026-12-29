@@ -6,15 +6,12 @@ hierarchy -auto-top
 proc
 flatten
 tribuf -logic
-opt_expr
-opt_clean
+synth -flatten -noabc
 # Legalize storage elements to ATF15xx hardware capabilities:
 # rising/falling DFFs with optional CE, async reset, and async preset (or latches)
 dfflegalize -cell $_DFF_P_ x -cell $_DFF_N_ x -cell $_DFFE_PP_ x -cell $_DFFE_NP_ x \
             -cell $_DFF_PP0_ x -cell $_DFF_PP1_ x -cell $_DFF_NP0_ x -cell $_DFF_NP1_ x \
             -cell $_DFFE_PP0P_ x -cell $_DFFE_PP1P_ x -cell $_DFFSRE_PPPP_ x \
             -cell $_DLATCH_P_ x -cell $_DLATCH_PP0_ x
-techmap
-opt -fast
 simplemap
 opt_clean -purge

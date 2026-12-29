@@ -21,15 +21,15 @@ fn print_usage() {
         "atf15xx-fitter {} — Open-source fitter for Microchip/Atmel ATF15xx CPLDs\n\
          \n\
          Usage:\n\
-         \x20 atf15xx-fitter -i <input.json|input.tt2|input.pla> -d <ATF1502AS|ATF1504AS> -p <PACKAGE> -o <out.jed> [options]\n\
+         \x20 atf15xx-fitter -i <input.json|input.tt2|input.pla> -d <ATF1502AS|ATF1504AS|ATF1508AS> -p <PACKAGE> -o <out.jed> [options]\n\
          \n\
          Modern & Legacy fit15xx-Compatible Options:\n\
          \x20 -i, --input <FILE>          Input Yosys JSON (.json) or Berkeley PLA / CUPL (.tt2, .pla)\n\
          \x20 -o, --output <FILE>         Output JEDEC file (.jed) [default: <input_stem>.jed]\n\
          \x20 --svf <FILE>                Optional JTAG SVF output (.svf)\n\
          \x20 --report <FILE>             Optional fitter report output (.fit) [default: <output_stem>.fit]\n\
-         \x20 -d, --tech <DEVICE>         Target device (ATF1502AS, ATF1504AS, ATF1502ASV, ...)\n\
-         \x20 -p, --device, -dev <PKG>    Target package or CUPL mnemonic (PLCC44, TQFP44, PLCC84, TQFP100, p1502c44, ...)\n\
+         \x20 -d, --tech <DEVICE>         Target device (ATF1502AS, ATF1504AS, ATF1508AS, ATF1502ASV, ...)\n\
+         \x20 -p, --device, -dev <PKG>    Target package or CUPL mnemonic (PLCC44, TQFP44, PLCC68, PLCC84, PQFP100, TQFP100, PQFP160, p1502c44, ...)\n\
          \x20 --pins <FILE.pin>           Optional pin constraint file (.pin)\n\
          \x20 --top <MODULE>              Top module name for multi-module Yosys JSON\n\
          \x20 -ifmt, --format <FMT>       Input format: auto, json, tt2, pla\n\

@@ -12,12 +12,15 @@ use crate::bitstream::jedec::parse_jed;
 
 static DB_1502AS: OnceLock<ChipDb> = OnceLock::new();
 static DB_1504AS: OnceLock<ChipDb> = OnceLock::new();
+static DB_1508AS: OnceLock<ChipDb> = OnceLock::new();
 
 const RAW_1502AS_GZ: &[u8] = include_bytes!("../../data/atf1502as.json.gz");
 const RAW_1504AS_GZ: &[u8] = include_bytes!("../../data/atf1504as.json.gz");
+const RAW_1508AS_GZ: &[u8] = include_bytes!("../../data/atf1508as.json.gz");
 
 const TPL_1502AS_JED: &str = include_str!("../../data/atf1502as_template.jed");
 const TPL_1504AS_JED: &str = include_str!("../../data/atf1504as_template.jed");
+const TPL_1508AS_JED: &str = include_str!("../../data/atf1508as_template.jed");
 
 /// Signal source capable of feeding UIM switches, GOE muxes, or GCLK muxes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -205,10 +208,13 @@ impl ChipDb {
                     TPL_1504AS_JED,
                 )))
             }
-            DeviceFamily::Atf1508As => Err(
-                "ATF1508AS fuse database not yet generated; ATF1502AS and ATF1504AS are ready"
-                    .to_string(),
-            ),
+            DeviceFamily::Atf1508As => {
+                Ok(DB_1508AS.get_or_init(|| Self::load_embedded(
+                    DeviceFamily::Atf1508As,
+                    RAW_1508AS_GZ,
+                    TPL_1508AS_JED,
+                )))
+            }
         }
     }
 
@@ -237,6 +243,8 @@ impl ChipDb {
             "TQFP100"
         } else if upper.contains("PQFP100") || upper.ends_with("Q100") {
             "PQFP100"
+        } else if upper.contains("PQFP160") || upper.ends_with("Q160") {
+            "PQFP160"
         } else {
             return None;
         };
