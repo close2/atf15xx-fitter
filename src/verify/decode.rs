@@ -32,6 +32,8 @@ pub struct DecodedMacrocell {
 pub struct DecodedChip {
     pub armed: bool,
     pub jtag_enabled: bool,
+    pub config_opts: BTreeMap<String, String>,
+    pub user_bytes: Vec<u8>,
     pub uim_sources: Vec<Option<SignalSource>>,
     pub gclr_invert: bool,
     pub gclk_sources: [Option<(SignalSource, bool)>; 3],
@@ -58,6 +60,23 @@ pub fn decode_fuses(db: &ChipDb, fuses: &[u8]) -> Result<DecodedChip, String> {
         .decode(fuses)
         .ok_or_else(|| "invalid jtag_pin_func fuse code".to_string())?;
     let jtag_enabled = jtag_str == "jtag";
+
+    let mut config_opts = BTreeMap::new();
+    for (k, ff) in &db.config.options {
+        if let Some(val) = ff.decode(fuses) {
+            config_opts.insert(k.clone(), val.to_string());
+        }
+    }
+    let mut user_bytes = Vec::with_capacity(db.user_bytes.len());
+    for ufield in &db.user_bytes {
+        let mut b = 0u8;
+        for (bit, &f_idx) in ufield.fuses.iter().enumerate().take(8) {
+            if fuses[f_idx] != 0 {
+                b |= 1u8 << (7 - bit);
+            }
+        }
+        user_bytes.push(b);
+    }
 
     let gclr_inv = db
         .gclr
@@ -196,6 +215,8 @@ pub fn decode_fuses(db: &ChipDb, fuses: &[u8]) -> Result<DecodedChip, String> {
     Ok(DecodedChip {
         armed,
         jtag_enabled,
+        config_opts,
+        user_bytes,
         uim_sources,
         gclr_invert: gclr_inv,
         gclk_sources,
@@ -270,7 +291,8 @@ impl DecodedChip {
 
         // Fixed-point relaxation across UIM / foldback / cascade combinational paths
         let mut converged = false;
-        for _iter in 0..32 {
+        let max_iters = (n_mcs + 16).max(64);
+        for _iter in 0..max_iters {
             let prev_fb = mc_fb.clone();
             let prev_flb = mc_flb.clone();
             let prev_io_a = mc_io_a.clone();
@@ -434,19 +456,36 @@ impl DecodedChip {
                 mc_flb[mc_idx] = flb_out;
 
                 let ioq = read_pad(&mc_info.pad, &mc_io_a, &mc_io_en);
-                let ffq = state.ff_q[mc_idx];
+                let prev_ffq = state.ff_q[mc_idx];
 
-                let (ff_d, io_a) = match (
+                let (ff_d, mut io_a) = match (
                     dmc.opts["d_mux"].as_str(),
                     dmc.opts["o_mux"].as_str(),
                     dmc.opts["dfast_mux"].as_str(),
                 ) {
-                    ("comb", "sync", "pad") => (xt, ffq),
-                    ("fast", "sync", "pad") => (ioq, ffq),
+                    ("comb", "sync", "pad") => (xt, prev_ffq),
+                    ("fast", "sync", "pad") => (ioq, prev_ffq),
                     ("comb", "comb", "pt2") => (xt, xt),
                     ("fast", "comb", "pt2") => (pt[1], xt),
                     other => return Err(format!("unexpected d/o/dfast mux: {other:?}")),
                 };
+
+                let eff_q = if dmc.opts["storage"] == "latch" {
+                    if ff_ar {
+                        false
+                    } else if ff_as {
+                        true
+                    } else if ff_clk && ff_ce {
+                        ff_d
+                    } else {
+                        prev_ffq
+                    }
+                } else {
+                    prev_ffq
+                };
+                if dmc.opts["o_mux"] == "sync" {
+                    io_a = eff_q;
+                }
 
                 let open_drain = dmc.opts["output_driver"] == "open_drain";
                 let (eff_io_a, eff_io_en) = if open_drain {
@@ -460,7 +499,7 @@ impl DecodedChip {
                 mc_io_en[mc_idx] = eff_io_en;
                 mc_fb[mc_idx] = match dmc.opts["fb_mux"].as_str() {
                     "comb" => xt,
-                    "sync" => ffq,
+                    "sync" => eff_q,
                     other => return Err(format!("unexpected fb_mux: {other}")),
                 };
                 mc_ff_d[mc_idx] = ff_d;

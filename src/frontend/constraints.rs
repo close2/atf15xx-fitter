@@ -61,7 +61,9 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
             ));
         }
 
-        for &attr in &tokens[attr_start..] {
+        let mut aidx = attr_start;
+        while aidx < tokens.len() {
+            let attr = tokens[aidx];
             if attr.eq_ignore_ascii_case("OPEN_DRAIN") || attr.eq_ignore_ascii_case("OD") {
                 for out in &mut ir.outputs {
                     if out.name == sig_name {
@@ -80,14 +82,38 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
                         out.fast_slew = true;
                     }
                 }
-            } else if let Some(mc_s) = attr
-                .strip_prefix("MC=")
-                .or_else(|| attr.strip_prefix("mc="))
-            {
-                if let Ok(mc_num) = mc_s.parse::<usize>() {
-                    ir.mc_constraints.insert(sig_name.to_string(), mc_num);
+            } else if attr.eq_ignore_ascii_case("MC") {
+                let Some(&num_tok) = tokens.get(aidx + 1) else {
+                    return Err(format!("line {}: missing macrocell number after MC", lineno + 1));
+                };
+                let mc_num: usize = num_tok.parse().map_err(|_| {
+                    format!("line {}: invalid macrocell number '{num_tok}'", lineno + 1)
+                })?;
+                if mc_num == 0 || mc_num > 256 {
+                    return Err(format!(
+                        "line {}: macrocell number {mc_num} out of range (1..=256)",
+                        lineno + 1
+                    ));
                 }
+                ir.mc_constraints.insert(sig_name.to_string(), mc_num);
+                aidx += 1;
+            } else if let Some(mc_s) = attr
+                .strip_prefix("MC")
+                .or_else(|| attr.strip_prefix("mc"))
+            {
+                let mc_s = mc_s.strip_prefix('=').unwrap_or(mc_s);
+                let mc_num: usize = mc_s.parse().map_err(|_| {
+                    format!("line {}: invalid macrocell attribute '{attr}'", lineno + 1)
+                })?;
+                if mc_num == 0 || mc_num > 256 {
+                    return Err(format!(
+                        "line {}: macrocell number {mc_num} out of range (1..=256)",
+                        lineno + 1
+                    ));
+                }
+                ir.mc_constraints.insert(sig_name.to_string(), mc_num);
             }
+            aidx += 1;
         }
     }
     Ok(())

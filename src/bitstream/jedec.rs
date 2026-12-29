@@ -2,6 +2,15 @@
 
 use std::fmt::Write;
 
+const MAX_JED_FUSES: usize = 1_000_000;
+
+fn sanitize_jed_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c >= '\x20' || c == '\n' || c == '\r')
+        .map(|c| if c == '*' { '_' } else { c })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JedecFile {
     pub design_spec: String,
@@ -25,7 +34,7 @@ impl JedecFile {
 
     pub fn to_jed_string(&self) -> String {
         let mut body = String::with_capacity(self.fuses.len() + 1024);
-        let clean_spec = self.design_spec.replace('*', "");
+        let clean_spec = sanitize_jed_text(&self.design_spec);
         body.push('\x02');
         body.push_str(&clean_spec);
         if !clean_spec.ends_with('\n') {
@@ -34,7 +43,7 @@ impl JedecFile {
         body.push_str("*\n");
         let _ = writeln!(body, "QF{}* F0*", self.fuses.len());
         for note in &self.notes {
-            let clean_note = note.replace('*', "");
+            let clean_note = sanitize_jed_text(note);
             let _ = writeln!(body, "N {}*", clean_note);
         }
         for (chunk_idx, chunk) in self.fuses.chunks(64).enumerate() {
@@ -129,6 +138,11 @@ pub fn parse_jed(input: &str) -> Result<JedecFile, String> {
                 .trim()
                 .parse()
                 .map_err(|_| format!("invalid QF field: {raw_field}"))?;
+            if count > MAX_JED_FUSES {
+                return Err(format!(
+                    "QF fuse count {count} exceeds limit ({MAX_JED_FUSES})"
+                ));
+            }
             fuse_count = Some(count);
             fuses = vec![default_state; count];
         } else if let Some(f_str) = raw_field.strip_prefix('F') {
@@ -191,9 +205,10 @@ pub fn parse_jed(input: &str) -> Result<JedecFile, String> {
 
     let mut transmission_checksum = None;
     if let (Some(stx), Some(etx)) = (start_idx, etx_pos) {
-        let after_etx = input[etx + 1..].trim();
-        if after_etx.len() >= 4 && after_etx[..4].chars().all(|c| c.is_ascii_hexdigit()) {
-            let tx_val = u16::from_str_radix(&after_etx[..4], 16).unwrap_or(0);
+        let after_bytes = input[etx + 1..].trim_start().as_bytes();
+        if after_bytes.len() >= 4 && after_bytes[..4].iter().all(|b| b.is_ascii_hexdigit()) {
+            let hex = std::str::from_utf8(&after_bytes[..4]).unwrap();
+            let tx_val = u16::from_str_radix(hex, 16).unwrap_or(0);
             transmission_checksum = Some(tx_val);
             if tx_val != 0 {
                 let computed_tx: u16 = bytes[stx..=etx]

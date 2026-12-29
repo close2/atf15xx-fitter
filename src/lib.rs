@@ -15,7 +15,7 @@ use crate::bitstream::report::format_fit_report;
 use crate::bitstream::svf::generate_svf;
 use crate::chipdb::ChipDb;
 use crate::ir::{CpldIr, FitterOptions};
-use crate::opt::optimize_ir;
+use crate::opt::optimize_ir_with_init;
 use crate::pnr::{FitResult, fit_design};
 use crate::timing::{TimingReport, analyze_timing};
 
@@ -87,7 +87,7 @@ pub fn compile_design(
         .ok_or_else(|| format!("unsupported package '{package}' for {}", family.canonical_name()))?
         .to_string();
 
-    optimize_ir(&mut ir)?;
+    optimize_ir_with_init(&mut ir, options.power_up_reset)?;
     let fit = if options.optimize_speed {
         let area_baseline_ir = ir.clone();
         let locked_caps =
@@ -97,10 +97,11 @@ pub fn compile_design(
             let mut cand_ir = area_baseline_ir.clone();
             if pct > 0 {
                 let target_mcs = (db.macrocells.len() * pct) / 100;
-                crate::opt::flatten_critical_paths_for_speed(
+                crate::opt::flatten_critical_paths_for_speed_with_init(
                     &mut cand_ir,
                     target_mcs,
                     &locked_caps,
+                    options.power_up_reset,
                 )?;
             }
             if let Ok(res) = fit_design(db, &resolved_pkg, &mut cand_ir, options) {

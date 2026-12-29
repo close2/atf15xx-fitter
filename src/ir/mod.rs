@@ -19,7 +19,7 @@ impl VarMask {
     }
 
     pub const fn bit(v: usize) -> Self {
-        debug_assert!(v < MAX_SIGNALS);
+        assert!(v < MAX_SIGNALS, "signal index exceeds MAX_SIGNALS");
         if v < 128 {
             Self([1u128 << v, 0])
         } else {
@@ -28,7 +28,7 @@ impl VarMask {
     }
 
     pub const fn contains(self, v: usize) -> bool {
-        debug_assert!(v < MAX_SIGNALS);
+        assert!(v < MAX_SIGNALS, "signal index exceeds MAX_SIGNALS");
         if v < 128 {
             ((self.0[0] >> v) & 1) != 0
         } else {
@@ -37,7 +37,7 @@ impl VarMask {
     }
 
     pub fn set(&mut self, v: usize, val: bool) {
-        debug_assert!(v < MAX_SIGNALS);
+        assert!(v < MAX_SIGNALS, "signal index {v} exceeds MAX_SIGNALS ({MAX_SIGNALS})");
         let (word, shift) = if v < 128 { (0, v) } else { (1, v - 128) };
         let b = 1u128 << shift;
         if val {
@@ -166,7 +166,7 @@ impl Cube {
     }
 
     pub fn with_lit(mut self, var: usize, polarity: bool) -> Self {
-        debug_assert!(var < MAX_SIGNALS);
+        assert!(var < MAX_SIGNALS, "signal index {var} exceeds MAX_SIGNALS ({MAX_SIGNALS})");
         if polarity {
             self.pos.set(var, true);
         } else {
@@ -348,8 +348,8 @@ pub struct IrRegister {
     pub ar: Option<Sop>,
     /// Optional active-high asynchronous preset (`AS -> Q = 1`).
     pub ap: Option<Sop>,
-    /// Power-up / initial state (`false` = `0`, `true` = `1`).
-    pub init: bool,
+    /// Power-up / initial state (`None` = don't-care / `x`, `Some(false)` = `0`, `Some(true)` = `1`).
+    pub init: Option<bool>,
     /// True if `D` comes directly from an input pad (eligible for fast input path).
     pub fast_input_pad: Option<String>,
 }
@@ -395,6 +395,10 @@ pub struct FitterOptions {
     pub speed_grade: u8,
     pub ues_ascii: Option<[u8; 2]>,
     pub optimize_speed: bool,
+    /// Optional default power-up state applied to registers whose `init` is `None`.
+    pub power_up_reset: Option<bool>,
+    /// Power-on reset hysteresis (`false` = `"small"`, `true` = `"large"`).
+    pub power_reset_hysteresis: bool,
 }
 
 impl Default for FitterOptions {
@@ -410,6 +414,8 @@ impl Default for FitterOptions {
             speed_grade: 10,
             ues_ascii: None,
             optimize_speed: false,
+            power_up_reset: None,
+            power_reset_hysteresis: false,
         }
     }
 }
@@ -444,6 +450,12 @@ impl CpldIr {
 
     pub fn intern_signal(&mut self, name: &str, kind: SignalKind) -> Result<usize, String> {
         if let Some(&id) = self.signal_by_name.get(name) {
+            if self.signals[id].kind != kind {
+                return Err(format!(
+                    "signal '{name}' kind conflict ({:?} vs {:?})",
+                    self.signals[id].kind, kind
+                ));
+            }
             return Ok(id);
         }
         let id = self.signals.len();
@@ -459,5 +471,28 @@ impl CpldIr {
         });
         self.signal_by_name.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    pub fn intern_unique_signal(
+        &mut self,
+        base_name: &str,
+        kind: SignalKind,
+        suffix_hint: u64,
+    ) -> Result<usize, String> {
+        if !self.signal_by_name.contains_key(base_name) {
+            return self.intern_signal(base_name, kind);
+        }
+        let cand = format!("{base_name}${suffix_hint}");
+        if !self.signal_by_name.contains_key(&cand) {
+            return self.intern_signal(&cand, kind);
+        }
+        let mut k = 0usize;
+        loop {
+            let next = format!("{base_name}${suffix_hint}_{k}");
+            if !self.signal_by_name.contains_key(&next) {
+                return self.intern_signal(&next, kind);
+            }
+            k += 1;
+        }
     }
 }

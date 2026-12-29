@@ -39,6 +39,8 @@ fn print_usage() {
          \x20 --optimize-speed            Spend spare macrocells to flatten critical paths into parallel cascades\n\
          \x20 --jtag <on|off>             Reserve JTAG ISP pins (default: on)\n\
          \x20 --pin-keeper <on|off>       Enable bus-keeper termination (default: off)\n\
+         \x20 --power-reset <on|off>      Enable large power-on reset hysteresis (default: off)\n\
+         \x20 --power-up-reset <0|1|auto> Force default register power-up state (default: auto)\n\
          \x20 -str, -strategy <KEY=VAL>   Legacy Atmel strategy option (JTAG=off, pin_keep=on, output_fast=off, ...)\n\
          \x20 -h, --help                  Show this help message\n\
          \x20 -V, --version               Show version",
@@ -51,6 +53,24 @@ fn parse_on_off(val: &str) -> Result<bool, String> {
         "on" | "true" | "1" | "yes" => Ok(true),
         "off" | "false" | "0" | "no" => Ok(false),
         other => Err(format!("expected on/off, got '{other}'")),
+    }
+}
+
+fn validate_speed_grade(g: u8) -> Result<u8, String> {
+    match g {
+        5 | 7 | 10 | 12 | 15 | 20 | 25 => Ok(g),
+        other => Err(format!(
+            "unsupported speed grade '{other}' (expected 5, 7, 10, 12, 15, 20, or 25)"
+        )),
+    }
+}
+
+fn parse_power_up_reset(val: &str) -> Result<Option<bool>, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "0" | "gnd" | "low" => Ok(Some(false)),
+        "1" | "vcc" | "high" => Ok(Some(true)),
+        "auto" | "none" | "x" => Ok(None),
+        other => Err(format!("expected 0, 1, or auto, got '{other}'")),
     }
 }
 
@@ -79,11 +99,14 @@ fn apply_strategy_kv(
         "security" => opts.security = parse_on_off(val)?,
         "preassign" => opts.preassign = parse_preassign(val)?,
         "tpd" => {
-            opts.speed_grade = val
+            let g = val
                 .trim()
                 .parse::<u8>()
                 .map_err(|_| format!("invalid tPD speed grade '{val}'"))?;
+            opts.speed_grade = validate_speed_grade(g)?;
         }
+        "power_reset" => opts.power_reset_hysteresis = parse_on_off(val)?,
+        "power_up_reset" => opts.power_up_reset = parse_power_up_reset(val)?,
         "ues" => {
             let b = val.as_bytes();
             if !b.is_empty() {
@@ -110,7 +133,7 @@ fn apply_strategy_kv(
         },
         // Benign legacy optimization hints accepted for drop-in script compatibility
         "xor_synthesis" | "foldback_logic" | "cascade_logic" | "logic_doubling"
-        | "push_gate" | "latch_synthesis" | "soft_buffer" | "fast_inlatch" | "power_reset"
+        | "push_gate" | "latch_synthesis" | "soft_buffer" | "fast_inlatch"
         | "tdi_pullup" | "tms_pullup" | "gclk_itd" | "verilog_sim" | "vhdl_sim" | "out_edif"
         | "lib" | "debug" => {}
         _ => {}
@@ -167,15 +190,18 @@ fn run() -> Result<(), String> {
                     }
                     "-preassign" | "--preassign" => opts.preassign = parse_preassign(inline_val)?,
                     "-tpd" | "--speed" => {
-                        opts.speed_grade = inline_val
+                        let g: u8 = inline_val
                             .parse()
                             .map_err(|_| format!("invalid speed grade '{inline_val}'"))?;
+                        opts.speed_grade = validate_speed_grade(g)?;
                     }
                     "--optimize-speed" | "--opt-speed" => {
                         opts.optimize_speed = parse_on_off(inline_val)?;
                     }
                     "--jtag" => opts.jtag_enabled = parse_on_off(inline_val)?,
                     "--pin-keeper" => opts.pin_keeper = parse_on_off(inline_val)?,
+                    "--power-reset" => opts.power_reset_hysteresis = parse_on_off(inline_val)?,
+                    "--power-up-reset" => opts.power_up_reset = parse_power_up_reset(inline_val)?,
                     "-ifmt" | "--format" => {
                         apply_strategy_kv("ifmt", inline_val, &mut opts, &mut fmt, &mut pin_file)?;
                     }
@@ -270,9 +296,10 @@ fn run() -> Result<(), String> {
             "-tpd" | "--speed" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing argument for -tpd/--speed")?;
-                opts.speed_grade = v
+                let g: u8 = v
                     .parse()
                     .map_err(|_| format!("invalid speed grade '{v}'"))?;
+                opts.speed_grade = validate_speed_grade(g)?;
             }
             "--optimize-speed" | "--opt-speed" => {
                 opts.optimize_speed = true;
@@ -285,6 +312,17 @@ fn run() -> Result<(), String> {
                 i += 1;
                 opts.pin_keeper =
                     parse_on_off(args.get(i).ok_or("missing argument for --pin-keeper")?)?;
+            }
+            "--power-reset" => {
+                i += 1;
+                opts.power_reset_hysteresis =
+                    parse_on_off(args.get(i).ok_or("missing argument for --power-reset")?)?;
+            }
+            "--power-up-reset" => {
+                i += 1;
+                opts.power_up_reset = parse_power_up_reset(
+                    args.get(i).ok_or("missing argument for --power-up-reset")?,
+                )?;
             }
             "-lib" => {
                 // Skip legacy `-lib aprim.lib` argument
@@ -336,11 +374,15 @@ fn run() -> Result<(), String> {
     }
 
     // Resolve device family & package (remember legacy `-dev p1502c44` encodes BOTH!)
-    let family = tech_arg
-        .as_deref()
-        .and_then(DeviceFamily::parse_name)
-        .or_else(|| pkg_arg.as_deref().and_then(DeviceFamily::parse_name))
-        .unwrap_or(DeviceFamily::Atf1502As);
+    let family = if let Some(ref t) = tech_arg {
+        DeviceFamily::parse_name(t).ok_or_else(|| {
+            format!("unsupported device family '{t}' (expected ATF1502AS, ATF1504AS, or ATF1508AS)")
+        })?
+    } else if let Some(ref p) = pkg_arg {
+        DeviceFamily::parse_name(p).unwrap_or(DeviceFamily::Atf1502As)
+    } else {
+        DeviceFamily::Atf1502As
+    };
 
     let package = pkg_arg.unwrap_or_else(|| match family {
         DeviceFamily::Atf1502As | DeviceFamily::Atf1504As => "PLCC44".to_string(),
@@ -390,7 +432,14 @@ fn run() -> Result<(), String> {
     fs::write(&jed_out, &artifacts.jed_text)
         .map_err(|e| format!("failed to write '{}': {e}", jed_out.display()))?;
 
-    let fit_out = output_fit.unwrap_or_else(|| Path::new(&jed_out).with_extension("fit"));
+    let fit_out = output_fit.unwrap_or_else(|| {
+        let cand = Path::new(&jed_out).with_extension("fit");
+        if cand == jed_out {
+            PathBuf::from(format!("{}.report", jed_out.display()))
+        } else {
+            cand
+        }
+    });
     fs::write(&fit_out, &artifacts.fit_report)
         .map_err(|e| format!("failed to write '{}': {e}", fit_out.display()))?;
 

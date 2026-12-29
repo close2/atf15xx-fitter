@@ -43,12 +43,12 @@ from bitarray import bitarray
 
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "vendor"
-SP = Path(
-    os.environ.get(
-        "ATF_SCRATCHPAD",
-        "/tmp/claude-1000/-home-cl-projects-nes-esp32-tetris/8f14a1b7-db4f-451d-861b-fa1033096915/scratchpad",
-    )
-)
+_sp_env = os.environ.get("ATF_SCRATCHPAD")
+SP = None
+if _sp_env:
+    _cand_sp = Path(_sp_env)
+    if _cand_sp.exists() and _cand_sp.stat().st_uid == os.getuid():
+        SP = _cand_sp
 PLDFIT_DIR = Path(os.environ.get("ATF_PLDFIT_DIR", str(VENDOR / "pldfit")))
 WINEPREFIX = Path(os.environ.get("ATF_WINEPREFIX", str(VENDOR / "wineprefix")))
 WORKERS_ROOT = WINEPREFIX / "drive_c" / "fuzz_workers"
@@ -64,22 +64,23 @@ DEVICE_NAME = "ATF1508AS"
 PACKAGE = "PQFP160"
 
 ENV = os.environ.copy()
-_extra_path = []
-_extra_ld = []
-if (SP / "tools/wine/usr/bin").exists():
-    _extra_path.append(str(SP / "tools/wine/usr/bin"))
-if (SP / "tools/ys/usr/bin").exists():
-    _extra_path.append(str(SP / "tools/ys/usr/bin"))
-if (SP / "tools/wine/usr/lib").exists():
-    _extra_ld.append(str(SP / "tools/wine/usr/lib"))
-if (SP / "tools/wine/usr/lib32").exists():
-    _extra_ld.append(str(SP / "tools/wine/usr/lib32"))
-if (SP / "tools/ys/usr/lib").exists():
-    _extra_ld.append(str(SP / "tools/ys/usr/lib"))
-if _extra_path:
-    ENV["PATH"] = ":".join(_extra_path + [ENV.get("PATH", "")])
-if _extra_ld:
-    ENV["LD_LIBRARY_PATH"] = ":".join(_extra_ld + [ENV.get("LD_LIBRARY_PATH", "")])
+if SP is not None:
+    _extra_path = []
+    _extra_ld = []
+    if (SP / "tools/wine/usr/bin").exists():
+        _extra_path.append(str(SP / "tools/wine/usr/bin"))
+    if (SP / "tools/ys/usr/bin").exists():
+        _extra_path.append(str(SP / "tools/ys/usr/bin"))
+    if (SP / "tools/wine/usr/lib").exists():
+        _extra_ld.append(str(SP / "tools/wine/usr/lib"))
+    if (SP / "tools/wine/usr/lib32").exists():
+        _extra_ld.append(str(SP / "tools/wine/usr/lib32"))
+    if (SP / "tools/ys/usr/lib").exists():
+        _extra_ld.append(str(SP / "tools/ys/usr/lib"))
+    if _extra_path:
+        ENV["PATH"] = ":".join(_extra_path + [ENV.get("PATH", "")])
+    if _extra_ld:
+        ENV["LD_LIBRARY_PATH"] = ":".join(_extra_ld + [ENV.get("LD_LIBRARY_PATH", "")])
 ENV["WINEPREFIX"] = str(WINEPREFIX)
 ENV["WINEDLLOVERRIDES"] = "mscoree,mshtml="
 ENV["WINEDEBUG"] = "-all"
@@ -415,19 +416,18 @@ class WorkerPool:
         eff_fmt = fmt
         if fmt == "v":
             (wdir / "work.v").write_text(src)
-            subprocess.run(
-                [
-                    "yosys",
-                    "-q",
-                    "-p",
+            ys_path = wdir / "synth.ys"
+            ys_path.write_text(
+                "\n".join([
                     f"read_verilog -lib {CELLS_V}",
-                    "-p",
                     "read_verilog work.v",
-                    "-p",
                     "hierarchy",
-                    "-p",
                     "write_edif -attrprop work.edif",
-                ],
+                ])
+                + "\n"
+            )
+            subprocess.run(
+                ["yosys", "-q", "-s", str(ys_path)],
                 cwd=wdir,
                 env=ENV,
                 stdin=subprocess.DEVNULL,

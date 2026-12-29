@@ -110,7 +110,12 @@ pub fn analyze_timing(
     };
 
     let (max_tsu_ns, max_tco_ns, est_fmax_mhz) = if !fit.register_mcs.is_empty() {
-        let clk_delay = if fit.uses_array_clock {
+        let min_clk_delay = if fit.uses_global_clock || !fit.uses_array_clock {
+            p.t_glob
+        } else {
+            p.t_in + p.t_ic
+        };
+        let max_clk_delay = if fit.uses_array_clock {
             p.t_in + p.t_ic
         } else {
             p.t_glob
@@ -122,8 +127,8 @@ pub fn analyze_timing(
             + extra_hops * p.t_rd
             + max_cascade * p.t_pexp
             + flb_delay;
-        let tsu = (data_delay + p.t_su_int - clk_delay).max(p.t_fin + p.t_su_int);
-        let tco = clk_delay + p.t_rd + od;
+        let tsu = (data_delay + p.t_su_int - min_clk_delay).max(p.t_fin + p.t_su_int);
+        let tco = max_clk_delay + p.t_rd + od;
         let internal_period = p.t_rd
             + max_levels * (p.t_lad + lp)
             + extra_hops * p.t_rd

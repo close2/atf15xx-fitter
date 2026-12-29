@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
-use crate::opt::complement_sop;
+use crate::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, MAX_SIGNALS, SignalKind, Sop, StorageKind};
+use crate::opt::try_complement_sop;
+
+const MAX_PLA_OUTPUTS: usize = 1024;
+const MAX_PLA_ROWS: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputRole {
@@ -65,6 +68,7 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
     let mut phase: Vec<bool> = Vec::new();
     let mut declared_nodes: BTreeSet<String> = BTreeSet::new();
     let mut pin_map: BTreeMap<String, u16> = BTreeMap::new();
+    let mut init_map: BTreeMap<String, bool> = BTreeMap::new();
     let mut rows: Vec<(String, String)> = Vec::new();
 
     // Join lines ending with backslash continuation (used in CUPL .tt2 headers)
@@ -127,6 +131,26 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
                         }
                     }
                 }
+                "INIT" => {
+                    for &tok in &parts[1..] {
+                        if let Some((raw_sig, val_s)) = tok.split_once(':') {
+                            let clean_sig = raw_sig.trim_end_matches(['+', '-', '*']);
+                            match val_s {
+                                "0" => {
+                                    init_map.insert(clean_sig.to_string(), false);
+                                }
+                                "1" => {
+                                    init_map.insert(clean_sig.to_string(), true);
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "invalid #$ INIT value '{other}' for '{clean_sig}' (expected 0 or 1)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -144,22 +168,26 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             let cmd = parts.next().unwrap().to_ascii_lowercase();
             match cmd.as_str() {
                 ".i" => {
-                    num_in = Some(
-                        parts
-                            .next()
-                            .ok_or("missing count after .i")?
-                            .parse()
-                            .map_err(|_| "invalid .i count")?,
-                    );
+                    let v: usize = parts
+                        .next()
+                        .ok_or("missing count after .i")?
+                        .parse()
+                        .map_err(|_| "invalid .i count")?;
+                    if v > MAX_SIGNALS {
+                        return Err(format!(".i count {v} exceeds MAX_SIGNALS ({MAX_SIGNALS})"));
+                    }
+                    num_in = Some(v);
                 }
                 ".o" => {
-                    num_out = Some(
-                        parts
-                            .next()
-                            .ok_or("missing count after .o")?
-                            .parse()
-                            .map_err(|_| "invalid .o count")?,
-                    );
+                    let v: usize = parts
+                        .next()
+                        .ok_or("missing count after .o")?
+                        .parse()
+                        .map_err(|_| "invalid .o count")?;
+                    if v > MAX_PLA_OUTPUTS {
+                        return Err(format!(".o count {v} exceeds limit ({MAX_PLA_OUTPUTS})"));
+                    }
+                    num_out = Some(v);
                 }
                 ".p" | ".type" => {}
                 ".na" | ".name" => {
@@ -183,15 +211,18 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             }
         } else {
             // Product term row
+            if rows.len() >= MAX_PLA_ROWS {
+                return Err(format!("PLA row count exceeds limit ({MAX_PLA_ROWS})"));
+            }
             let parts: Vec<&str> = s_no_comment.split_whitespace().collect();
             if parts.len() >= 2 {
                 rows.push((parts[0].to_string(), parts[1].to_string()));
             } else if parts.len() == 1 {
                 let ni = num_in.ok_or_else(|| format!("line {}: product row before .i", idx + 1))?;
                 let no = num_out.ok_or_else(|| format!("line {}: product row before .o", idx + 1))?;
-                if parts[0].len() != ni + no {
+                if !parts[0].is_ascii() || Some(parts[0].len()) != ni.checked_add(no) {
                     return Err(format!(
-                        "line {}: expected {}+{} columns, got '{}'",
+                        "line {}: expected {}+{} ASCII columns, got '{}'",
                         idx + 1,
                         ni,
                         no,
@@ -205,6 +236,12 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
 
     let ni = num_in.unwrap_or(ilb.len());
     let no = num_out.unwrap_or(ob.len());
+    if ni > MAX_SIGNALS {
+        return Err(format!(".i count {ni} exceeds MAX_SIGNALS ({MAX_SIGNALS})"));
+    }
+    if no > MAX_PLA_OUTPUTS {
+        return Err(format!(".o count {no} exceeds limit ({MAX_PLA_OUTPUTS})"));
+    }
     if ilb.is_empty() {
         ilb = (0..ni).map(|i| format!("in{i}")).collect();
     }
@@ -323,9 +360,9 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
     // Build SOP per .ob column
     let mut col_sops: Vec<Sop> = vec![Sop::zero(); no];
     for (lineno, (in_pat, out_pat)) in rows.iter().enumerate() {
-        if in_pat.len() != ni || out_pat.len() != no {
+        if !in_pat.is_ascii() || !out_pat.is_ascii() || in_pat.len() != ni || out_pat.len() != no {
             return Err(format!(
-                "product row #{}: expected ({ni}, {no}) widths, got ({}, {})",
+                "product row #{}: expected ({ni}, {no}) ASCII widths, got ({}, {})",
                 lineno + 1,
                 in_pat.len(),
                 out_pat.len()
@@ -381,7 +418,7 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
     for (ocol, (base, role, inverted)) in parsed_obs.into_iter().enumerate() {
         let mut sop = std::mem::take(&mut col_sops[ocol]);
         if inverted {
-            sop = complement_sop(&sop);
+            sop = try_complement_sop(&sop)?;
         }
         let b = bundles.entry(base).or_default();
         let merge_into = |slot: &mut Option<Sop>, addition: Sop| {
@@ -429,7 +466,7 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
                 ce: bundle.ce,
                 ar: bundle.ar,
                 ap: bundle.ap,
-                init: false,
+                init: init_map.get(&name).copied(),
                 fast_input_pad: None,
             });
             if !is_buried {

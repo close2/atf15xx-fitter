@@ -11,32 +11,36 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "vendor"
-SP = Path(
-    os.environ.get(
-        "ATF_SCRATCHPAD",
-        "/tmp/claude-1000/-home-cl-projects-nes-esp32-tetris/8f14a1b7-db4f-451d-861b-fa1033096915/scratchpad",
-    )
-)
+_sp_env = os.environ.get("ATF_SCRATCHPAD")
+SP = None
+if _sp_env:
+    _cand_sp = Path(_sp_env)
+    if _cand_sp.exists() and _cand_sp.stat().st_uid == os.getuid():
+        SP = _cand_sp
 
 # Set up isolated paths without touching $SP/fit or $SP/wineprefix
-ATF_YOSYS_SRC = SP / "tools" / "atf15xx_yosys"
 ATF_YOSYS_DST = VENDOR / "atf15xx_yosys_ref"
-if ATF_YOSYS_SRC.exists() and not ATF_YOSYS_DST.exists():
-    os.makedirs(ATF_YOSYS_DST, exist_ok=True)
-    for fname in ["cells.lib", "techmap.v"]:
-        shutil.copy2(ATF_YOSYS_SRC / fname, ATF_YOSYS_DST / fname)
+if SP is not None:
+    ATF_YOSYS_SRC = SP / "tools" / "atf15xx_yosys"
+    if ATF_YOSYS_SRC.exists() and not ATF_YOSYS_DST.exists():
+        os.makedirs(ATF_YOSYS_DST, exist_ok=True)
+        for fname in ["cells.lib", "techmap.v"]:
+            shutil.copy2(ATF_YOSYS_SRC / fname, ATF_YOSYS_DST / fname)
 
 ENV = os.environ.copy()
-_extra_path = [str(p) for p in (SP / "tools/wine/usr/bin", SP / "tools/ys/usr/bin") if p.exists()]
-_extra_ld = [
-    str(p)
-    for p in (SP / "tools/wine/usr/lib", SP / "tools/wine/usr/lib32", SP / "tools/ys/usr/lib")
-    if p.exists()
-]
-if _extra_path:
-    ENV["PATH"] = ":".join(_extra_path + [ENV.get("PATH", "")])
-if _extra_ld:
-    ENV["LD_LIBRARY_PATH"] = ":".join(_extra_ld + [ENV.get("LD_LIBRARY_PATH", "")])
+if SP is not None:
+    _extra_path = [
+        str(p) for p in (SP / "tools/wine/usr/bin", SP / "tools/ys/usr/bin") if p.exists()
+    ]
+    _extra_ld = [
+        str(p)
+        for p in (SP / "tools/wine/usr/lib", SP / "tools/wine/usr/lib32", SP / "tools/ys/usr/lib")
+        if p.exists()
+    ]
+    if _extra_path:
+        ENV["PATH"] = ":".join(_extra_path + [ENV.get("PATH", "")])
+    if _extra_ld:
+        ENV["LD_LIBRARY_PATH"] = ":".join(_extra_ld + [ENV.get("LD_LIBRARY_PATH", "")])
 ENV["WINEPREFIX"] = os.environ.get("ATF_WINEPREFIX", str(VENDOR / "wineprefix"))
 ENV["WINEDLLOVERRIDES"] = "mscoree,mshtml="
 ENV["WINEDEBUG"] = "-all"
@@ -420,6 +424,12 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
     techmap_v = ATF_YOSYS_DST / "techmap.v"
     edif_file = work_dir / f"{name}.edif"
 
+    abc_exe = (SP / "tools/ys/usr/bin/abc") if SP is not None else None
+    abc_cmd = (
+        f"abc -exe {abc_exe} -liberty {cells_lib}"
+        if abc_exe is not None and abc_exe.exists()
+        else f"abc -liberty {cells_lib}"
+    )
     ys_exact = "\n".join([
         f"read_liberty -lib {cells_lib}",
         f"read_verilog {v_file}",
@@ -428,7 +438,7 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
         f"techmap -map {techmap_v} -D skip_DFFE_XX_",
         "simplemap",
         f"dfflibmap -liberty {cells_lib}",
-        f"abc -exe {SP / 'tools/ys/usr/bin/abc'} -liberty {cells_lib}",
+        abc_cmd,
         "iopadmap -bits -inpad INBUF Q:A -outpad BUF A:Q -toutpad TRI ENA:A:Q -tinoutpad bibuf EN:Q:A:PAD",
         "clean",
         "hierarchy",
@@ -438,8 +448,9 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
         r"delete t:$scopeinfo",
         f"write_edif -lsbidx {edif_file}",
     ])
-
-    subprocess.run(["yosys", "-q", "-p", ys_exact], cwd=work_dir, env=ENV, check=True)
+    ys_script = work_dir / f"{name}_atmel.ys"
+    ys_script.write_text(ys_exact + "\n")
+    subprocess.run(["yosys", "-q", "-s", str(ys_script)], cwd=work_dir, env=ENV, check=True)
 
     pin_lines = [f'CHIP "{name}" ASSIGNED TO AN {pkg}']
     for sig, pnum in d["pins"].items():
@@ -463,16 +474,28 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
         if f.exists():
             f.unlink()
 
-    win_cwd = f"C:\\bench_work\\{work_dir.name}"
+    win_exe = f"C:\\bench_work\\{work_dir.name}\\{fit_exe}"
     cmd = [
-        "wine", "cmd", "/c",
-        f"cd /d {win_cwd} && {fit_exe} -silent -i {name}.edif -ifmt edif -o {name}.jed -lib aprim.lib -tech {tech} -device {pkg} -tpd 10 -preassign keep -strategy JTAG {'on' if d['jtag'] else 'off'}"
-        + (
-            " -strategy optimize on -strategy XOR_Synthesis on -strategy Foldback_Logic on -strategy Cascade_Logic on -strategy logic_doubling on"
-            if max_opt
-            else ""
-        ),
+        "wine", win_exe,
+        "-silent",
+        "-i", f"{name}.edif",
+        "-ifmt", "edif",
+        "-o", f"{name}.jed",
+        "-lib", "aprim.lib",
+        "-tech", tech,
+        "-device", pkg,
+        "-tpd", "10",
+        "-preassign", "keep",
+        "-strategy", "JTAG", "on" if d["jtag"] else "off",
     ]
+    if max_opt:
+        cmd.extend([
+            "-strategy", "optimize", "on",
+            "-strategy", "XOR_Synthesis", "on",
+            "-strategy", "Foldback_Logic", "on",
+            "-strategy", "Cascade_Logic", "on",
+            "-strategy", "logic_doubling", "on",
+        ])
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -492,7 +515,6 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        subprocess.run(["pkill", "-9", "-f", win_cwd], stderr=subprocess.DEVNULL)
         proc.wait()
         return "TIMEOUT", dt_ms
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -517,8 +539,17 @@ def run_our_flow(
 
     pin_file.write_text("\n".join(f"{k} = {v}" for k, v in d["pins"].items()) + "\n")
     synth_script = ROOT / "yosys" / "synth_atf15xx.ys"
+    ys_ours = work_dir / f"{name}_ours.ys"
+    ys_ours.write_text(
+        "\n".join([
+            f"read_verilog {v_file}",
+            f"script {synth_script}",
+            f"write_json {json_file}",
+        ])
+        + "\n"
+    )
     subprocess.run(
-        ["yosys", "-q", "-p", f"read_verilog {v_file}; script {synth_script}; write_json {json_file}"],
+        ["yosys", "-q", "-s", str(ys_ours)],
         cwd=work_dir,
         env=ENV,
         check=True,

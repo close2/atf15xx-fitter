@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
-use crate::opt::{and_sop, complement_sop, minimize_sop, or_sop, xor_sop};
+use crate::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, MAX_SIGNALS, SignalKind, Sop, StorageKind};
+use crate::opt::{minimize_sop, or_sop, try_and_sop, try_complement_sop, try_xor_sop};
 
 /// Maximum product-term count allowed on a multi-fanout internal net before splitting it into
 /// a dedicated buried `IrNode` to prevent exponential SOP blow-up across XOR/adder chains.
@@ -90,6 +90,23 @@ fn decode_param_u64(v: &serde_json::Value) -> u64 {
     } else {
         0
     }
+}
+
+fn conn_bit(cname: &str, cell: &YosysCell, port: &str) -> Result<BitRef, String> {
+    let v = cell
+        .connections
+        .get(port)
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| format!("cell '{cname}' ({}) missing port '{port}'", cell.cell_type))?;
+    parse_bit(v)
+}
+
+fn param_u64(cname: &str, cell: &YosysCell, param: &str) -> Result<u64, String> {
+    let v = cell
+        .parameters
+        .get(param)
+        .ok_or_else(|| format!("cell '{cname}' ({}) missing parameter '{param}'", cell.cell_type))?;
+    Ok(decode_param_u64(v))
 }
 
 fn extract_pin_attr(attrs: &BTreeMap<String, serde_json::Value>) -> Option<u16> {
@@ -300,9 +317,10 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
 
     let mut ir = CpldIr::new(top_name.clone());
 
-    // Extract single-bit pin attributes from netnames
+    // Extract single-bit pin attributes, human names, and register init attributes from netnames
     let mut net_pin_attrs: BTreeMap<u64, u16> = BTreeMap::new();
     let mut net_human_names: BTreeMap<u64, String> = BTreeMap::new();
+    let mut net_init_attrs: BTreeMap<u64, bool> = BTreeMap::new();
     for (nname, ninfo) in &top_mod.netnames {
         if ninfo.bits.len() == 1 {
             if let Ok(BitRef::Net(nid)) = parse_bit(&ninfo.bits[0]) {
@@ -311,6 +329,41 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 }
                 if let Some(pin) = extract_pin_attr(&ninfo.attributes) {
                     net_pin_attrs.insert(nid, pin);
+                }
+            }
+        } else if !nname.starts_with('$') {
+            for (bidx, bval) in ninfo.bits.iter().enumerate() {
+                if let Ok(BitRef::Net(nid)) = parse_bit(bval) {
+                    net_human_names
+                        .entry(nid)
+                        .or_insert_with(|| format!("{nname}[{bidx}]"));
+                }
+            }
+        }
+        if let Some(init_val) = ninfo.attributes.get("init") {
+            if let Some(s) = init_val.as_str() {
+                // Yosys bitstrings are MSB-first: reverse to index LSB `bits[0]` first.
+                for (bidx, ch) in s.chars().rev().enumerate() {
+                    if bidx >= ninfo.bits.len() {
+                        break;
+                    }
+                    if let Ok(BitRef::Net(nid)) = parse_bit(&ninfo.bits[bidx]) {
+                        match ch {
+                            '0' => {
+                                net_init_attrs.insert(nid, false);
+                            }
+                            '1' => {
+                                net_init_attrs.insert(nid, true);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if let Some(n) = init_val.as_u64() {
+                for (bidx, bval) in ninfo.bits.iter().enumerate().take(64) {
+                    if let Ok(BitRef::Net(nid)) = parse_bit(bval) {
+                        net_init_attrs.insert(nid, ((n >> bidx) & 1) != 0);
+                    }
                 }
             }
         }
@@ -361,8 +414,8 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
     // 2. Classify cells into sequential elements, tri-state drivers, and combinational gates
     let mut comb_drivers: BTreeMap<u64, (&str, &YosysCell)> = BTreeMap::new();
     let mut tbuf_drivers: BTreeMap<u64, Vec<(BitRef, BitRef)>> = BTreeMap::new();
-    let mut seq_cells: Vec<(String, u64, &YosysCell, SeqSpec)> = Vec::new();
-    let mut s_dff_cells: Vec<(String, u64, &YosysCell)> = Vec::new();
+    let mut seq_cells: Vec<(usize, u64, &str, &YosysCell, SeqSpec)> = Vec::new();
+    let mut s_dff_cells: Vec<(usize, u64, &str, &YosysCell)> = Vec::new();
     let mut fanout_count: BTreeMap<u64, usize> = BTreeMap::new();
 
     let mut output_net_ids: BTreeSet<u64> = BTreeSet::new();
@@ -390,7 +443,7 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
         }
 
         if let Some(spec) = classify_seq_cell(&cell.cell_type) {
-            let q_bit = parse_bit(&cell.connections["Q"][0])?;
+            let q_bit = conn_bit(cname, cell, "Q")?;
             let BitRef::Net(q_nid) = q_bit else {
                 continue;
             };
@@ -398,11 +451,11 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 .get(&q_nid)
                 .cloned()
                 .unwrap_or_else(|| cname.clone());
-            let sig_id = ir.intern_signal(&reg_name, SignalKind::Register)?;
+            let sig_id = ir.intern_unique_signal(&reg_name, SignalKind::Register, q_nid)?;
             net_to_leaf_sig.insert(q_nid, sig_id);
-            seq_cells.push((reg_name, q_nid, cell, spec));
+            seq_cells.push((sig_id, q_nid, cname.as_str(), cell, spec));
         } else if cell.cell_type.starts_with("$_SDFF") {
-            let q_bit = parse_bit(&cell.connections["Q"][0])?;
+            let q_bit = conn_bit(cname, cell, "Q")?;
             let BitRef::Net(q_nid) = q_bit else {
                 continue;
             };
@@ -410,19 +463,19 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 .get(&q_nid)
                 .cloned()
                 .unwrap_or_else(|| cname.clone());
-            let sig_id = ir.intern_signal(&reg_name, SignalKind::Register)?;
+            let sig_id = ir.intern_unique_signal(&reg_name, SignalKind::Register, q_nid)?;
             net_to_leaf_sig.insert(q_nid, sig_id);
-            s_dff_cells.push((reg_name, q_nid, cell));
+            s_dff_cells.push((sig_id, q_nid, cname.as_str(), cell));
         } else if cell.cell_type == "$_TBUF_" || cell.cell_type == "$tribuf" {
-            let y_bit = parse_bit(&cell.connections["Y"][0])?;
+            let y_bit = conn_bit(cname, cell, "Y")?;
             if let BitRef::Net(y_nid) = y_bit {
-                let a_bit = parse_bit(&cell.connections["A"][0])?;
+                let a_bit = conn_bit(cname, cell, "A")?;
                 let e_key = if cell.connections.contains_key("E") {
                     "E"
                 } else {
                     "EN"
                 };
-                let e_bit = parse_bit(&cell.connections[e_key][0])?;
+                let e_bit = conn_bit(cname, cell, e_key)?;
                 tbuf_drivers.entry(y_nid).or_default().push((a_bit, e_bit));
             }
         } else {
@@ -484,7 +537,10 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
         }
     }
 
-    // 3. Recursive memoized SOP builder with cycle detection & multi-fanout node splitting
+    // 3. Iterative memoized SOP builder with cycle detection & multi-fanout node splitting
+    const MAX_SOP_DEPTH: usize = 4096;
+    const MAX_SOP_TABLE_LEN: usize = 65_536;
+
     struct ConeBuilder<'a> {
         ir: &'a mut CpldIr,
         comb_drivers: &'a BTreeMap<u64, (&'a str, &'a YosysCell)>,
@@ -506,158 +562,275 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             }
         }
 
-        fn eval_net(&mut self, nid: u64) -> Result<Sop, String> {
-            if let Some(cached) = self.memo.get(&nid) {
-                return Ok(cached.clone());
-            }
-            // Note: for pure output nets that are NOT bidir, check comb_drivers before leaf_sig;
-            // for bidir ports driven by $_TBUF_, reading `nid` inside logic reads the pad leaf_sig!
-            if let Some(&sig_id) = self.net_to_leaf_sig.get(&nid) {
-                if !self.comb_drivers.contains_key(&nid) {
-                    return Ok(Sop::var(sig_id, true));
+        fn cell_input_bits(cname: &str, cell: &YosysCell) -> Result<Vec<BitRef>, String> {
+            match cell.cell_type.as_str() {
+                "$_BUF_" | "$pos" | "$_NOT_" | "$not" | "$logic_not" => {
+                    Ok(vec![conn_bit(cname, cell, "A")?])
                 }
-            }
-            let Some(&(cname, cell)) = self.comb_drivers.get(&nid) else {
-                return Err(format!("undriven net #{nid} in Yosys JSON"));
-            };
-            if !self.visiting.insert(nid) {
-                return Err(format!("combinational loop detected at net #{nid} ({cname})"));
-            }
-
-            let get1 = |port: &str| -> Result<BitRef, String> {
-                let v = cell
-                    .connections
-                    .get(port)
-                    .and_then(|arr| arr.first())
-                    .ok_or_else(|| format!("cell '{cname}' ({}) missing port '{port}'", cell.cell_type))?;
-                parse_bit(v)
-            };
-
-            let raw_sop = match cell.cell_type.as_str() {
-                "$_BUF_" | "$pos" => self.eval_bit(get1("A")?)?,
-                "$_NOT_" | "$not" | "$logic_not" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    complement_sop(&a)
-                }
-                "$_AND_" | "$and" | "$logic_and" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    and_sop(&a, &b)
-                }
-                "$_NAND_" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    complement_sop(&and_sop(&a, &b))
-                }
-                "$_OR_" | "$or" | "$logic_or" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    or_sop(&a, &b)
-                }
-                "$_NOR_" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    complement_sop(&or_sop(&a, &b))
-                }
-                "$_ANDNOT_" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    and_sop(&a, &complement_sop(&b))
-                }
-                "$_ORNOT_" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    or_sop(&a, &complement_sop(&b))
-                }
-                "$_XOR_" | "$xor" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    xor_sop(&a, &b)
-                }
-                "$_XNOR_" | "$xnor" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    complement_sop(&xor_sop(&a, &b))
-                }
-                "$_MUX_" | "$mux" => {
-                    let a = self.eval_bit(get1("A")?)?;
-                    let b = self.eval_bit(get1("B")?)?;
-                    let s = self.eval_bit(get1("S")?)?;
-                    let not_s = complement_sop(&s);
-                    or_sop(&and_sop(&not_s, &a), &and_sop(&s, &b))
-                }
+                "$_AND_" | "$and" | "$logic_and" | "$_NAND_" | "$_OR_" | "$or" | "$logic_or"
+                | "$_NOR_" | "$_ANDNOT_" | "$_ORNOT_" | "$_XOR_" | "$xor" | "$_XNOR_"
+                | "$xnor" => Ok(vec![
+                    conn_bit(cname, cell, "A")?,
+                    conn_bit(cname, cell, "B")?,
+                ]),
+                "$_MUX_" | "$mux" => Ok(vec![
+                    conn_bit(cname, cell, "A")?,
+                    conn_bit(cname, cell, "B")?,
+                    conn_bit(cname, cell, "S")?,
+                ]),
                 "$sop" => {
-                    let width = decode_param_u64(&cell.parameters["WIDTH"]) as usize;
-                    let depth = decode_param_u64(&cell.parameters["DEPTH"]) as usize;
-                    let table_str = cell.parameters["TABLE"]
-                        .as_str()
-                        .ok_or("$sop TABLE parameter must be bitstring")?;
-                    // Yosys bitstring is MSB-first; reverse so index `2*(row*width + i)` is bit 0
-                    let tbits: Vec<char> = table_str.chars().rev().collect();
-                    let a_bits = &cell.connections["A"];
-                    let mut in_sops = Vec::with_capacity(width);
-                    let mut inv_sops = Vec::with_capacity(width);
-                    for i in 0..width {
-                        let s = self.eval_bit(parse_bit(&a_bits[i])?)?;
-                        inv_sops.push(complement_sop(&s));
-                        in_sops.push(s);
+                    let width = param_u64(cname, cell, "WIDTH")? as usize;
+                    let depth = param_u64(cname, cell, "DEPTH")? as usize;
+                    if width > MAX_SIGNALS {
+                        return Err(format!(
+                            "$sop cell '{cname}' WIDTH {width} exceeds MAX_SIGNALS ({MAX_SIGNALS})"
+                        ));
                     }
-                    let mut total = Sop::zero();
-                    for r in 0..depth {
-                        let mut prod = Sop::one();
-                        for i in 0..width {
-                            let base = 2 * (r * width + i);
-                            let b0 = tbits.get(base).copied().unwrap_or('0') == '1';
-                            let b1 = tbits.get(base + 1).copied().unwrap_or('0') == '1';
-                            match (b0, b1) {
-                                (true, false) => prod = and_sop(&prod, &inv_sops[i]),
-                                (false, true) => prod = and_sop(&prod, &in_sops[i]),
-                                (false, false) => {} // don't-care ('-')
-                                (true, true) => {
-                                    prod = Sop::zero();
-                                    break;
-                                }
-                            }
-                        }
-                        total = or_sop(&total, &prod);
+                    if depth > MAX_SOP_DEPTH {
+                        return Err(format!(
+                            "$sop cell '{cname}' DEPTH {depth} exceeds limit ({MAX_SOP_DEPTH})"
+                        ));
                     }
-                    total
+                    let table_str = cell
+                        .parameters
+                        .get("TABLE")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| format!("$sop cell '{cname}' TABLE parameter must be bitstring"))?;
+                    let needed_bits = width
+                        .checked_mul(depth)
+                        .and_then(|x| x.checked_mul(2))
+                        .ok_or_else(|| format!("$sop cell '{cname}' WIDTH*DEPTH*2 overflow"))?;
+                    if needed_bits > MAX_SOP_TABLE_LEN || table_str.len() > MAX_SOP_TABLE_LEN {
+                        return Err(format!(
+                            "$sop cell '{cname}' TABLE size exceeds limit ({MAX_SOP_TABLE_LEN})"
+                        ));
+                    }
+                    let a_bits = cell
+                        .connections
+                        .get("A")
+                        .ok_or_else(|| format!("$sop cell '{cname}' missing port 'A'"))?;
+                    if a_bits.len() != width {
+                        return Err(format!(
+                            "$sop cell '{cname}' port 'A' width {} does not match WIDTH {width}",
+                            a_bits.len()
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(width);
+                    for v in a_bits {
+                        out.push(parse_bit(v)?);
+                    }
+                    Ok(out)
                 }
-                other => {
-                    return Err(format!(
-                        "unsupported Yosys cell type '{other}' on cell '{cname}' (run `simplemap` in Yosys)"
-                    ));
+                other => Err(format!(
+                    "unsupported Yosys cell type '{other}' on cell '{cname}' (run `simplemap` in Yosys)"
+                )),
+            }
+        }
+
+        fn eval_net(&mut self, root_nid: u64) -> Result<Sop, String> {
+            let resolve = |memo: &BTreeMap<u64, Sop>, b: BitRef| -> Result<Sop, String> {
+                match b {
+                    BitRef::Const0 | BitRef::ConstZ => Ok(Sop::zero()),
+                    BitRef::Const1 => Ok(Sop::one()),
+                    BitRef::Net(cid) => memo
+                        .get(&cid)
+                        .cloned()
+                        .ok_or_else(|| format!("internal error: unresolved net #{cid}")),
                 }
             };
 
-            self.visiting.remove(&nid);
-            let mut min_sop = minimize_sop(&raw_sop);
+            let mut stack: Vec<(u64, bool)> = vec![(root_nid, false)];
+            while let Some((nid, expanded)) = stack.pop() {
+                if !expanded {
+                    if self.memo.contains_key(&nid) {
+                        continue;
+                    }
+                    // For bidir ports driven by $_TBUF_, reading `nid` inside logic reads the pad leaf_sig
+                    if let Some(&sig_id) = self.net_to_leaf_sig.get(&nid) {
+                        if !self.comb_drivers.contains_key(&nid) {
+                            self.memo.insert(nid, Sop::var(sig_id, true));
+                            continue;
+                        }
+                    }
+                    let Some(&(cname, cell)) = self.comb_drivers.get(&nid) else {
+                        return Err(format!("undriven net #{nid} in Yosys JSON"));
+                    };
+                    if !self.visiting.insert(nid) {
+                        return Err(format!("combinational loop detected at net #{nid} ({cname})"));
+                    }
+                    let inputs = Self::cell_input_bits(cname, cell)?;
+                    stack.push((nid, true));
+                    let mut seen_children = BTreeSet::new();
+                    for b in inputs.into_iter().rev() {
+                        if let BitRef::Net(child_nid) = b {
+                            if !seen_children.insert(child_nid) {
+                                continue;
+                            }
+                            if self.memo.contains_key(&child_nid) {
+                                continue;
+                            }
+                            if self.visiting.contains(&child_nid) {
+                                return Err(format!(
+                                    "combinational loop detected at net #{child_nid} ({cname})"
+                                ));
+                            }
+                            stack.push((child_nid, false));
+                        }
+                    }
+                } else {
+                    let &(cname, cell) = self.comb_drivers.get(&nid).ok_or_else(|| {
+                        format!("internal error: missing driver for net #{nid}")
+                    })?;
+                    let raw_sop = match cell.cell_type.as_str() {
+                        "$_BUF_" | "$pos" => resolve(&self.memo, conn_bit(cname, cell, "A")?)?,
+                        "$_NOT_" | "$not" | "$logic_not" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            try_complement_sop(&a)?
+                        }
+                        "$_AND_" | "$and" | "$logic_and" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_and_sop(&a, &b)?
+                        }
+                        "$_NAND_" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_complement_sop(&try_and_sop(&a, &b)?)?
+                        }
+                        "$_OR_" | "$or" | "$logic_or" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            or_sop(&a, &b)
+                        }
+                        "$_NOR_" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_complement_sop(&or_sop(&a, &b))?
+                        }
+                        "$_ANDNOT_" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_and_sop(&a, &try_complement_sop(&b)?)?
+                        }
+                        "$_ORNOT_" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            or_sop(&a, &try_complement_sop(&b)?)
+                        }
+                        "$_XOR_" | "$xor" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_xor_sop(&a, &b)?
+                        }
+                        "$_XNOR_" | "$xnor" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            try_complement_sop(&try_xor_sop(&a, &b)?)?
+                        }
+                        "$_MUX_" | "$mux" => {
+                            let a = resolve(&self.memo, conn_bit(cname, cell, "A")?)?;
+                            let b = resolve(&self.memo, conn_bit(cname, cell, "B")?)?;
+                            let s = resolve(&self.memo, conn_bit(cname, cell, "S")?)?;
+                            let not_s = try_complement_sop(&s)?;
+                            or_sop(&try_and_sop(&not_s, &a)?, &try_and_sop(&s, &b)?)
+                        }
+                        "$sop" => {
+                            let width = param_u64(cname, cell, "WIDTH")? as usize;
+                            let depth = param_u64(cname, cell, "DEPTH")? as usize;
+                            let table_str = cell
+                                .parameters
+                                .get("TABLE")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    format!("$sop cell '{cname}' TABLE parameter must be bitstring")
+                                })?;
+                            let tbits: Vec<char> = table_str.chars().rev().collect();
+                            let a_bits = cell
+                                .connections
+                                .get("A")
+                                .ok_or_else(|| format!("$sop cell '{cname}' missing port 'A'"))?;
+                            let mut in_sops = Vec::with_capacity(width);
+                            let mut inv_sops = Vec::with_capacity(width);
+                            for i in 0..width {
+                                let s = resolve(&self.memo, parse_bit(&a_bits[i])?)?;
+                                inv_sops.push(try_complement_sop(&s)?);
+                                in_sops.push(s);
+                            }
+                            let mut total = Sop::zero();
+                            for r in 0..depth {
+                                let mut prod = Sop::one();
+                                for i in 0..width {
+                                    let base = r
+                                        .checked_mul(width)
+                                        .and_then(|x| x.checked_add(i))
+                                        .and_then(|x| x.checked_mul(2))
+                                        .ok_or_else(|| {
+                                            format!("$sop cell '{cname}' table index overflow")
+                                        })?;
+                                    let b0 = tbits.get(base).copied().unwrap_or('0') == '1';
+                                    let b1 = tbits.get(base + 1).copied().unwrap_or('0') == '1';
+                                    match (b0, b1) {
+                                        (true, false) => prod = try_and_sop(&prod, &inv_sops[i])?,
+                                        (false, true) => prod = try_and_sop(&prod, &in_sops[i])?,
+                                        (false, false) => {}
+                                        (true, true) => {
+                                            prod = Sop::zero();
+                                            break;
+                                        }
+                                    }
+                                }
+                                total = or_sop(&total, &prod);
+                            }
+                            total
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported Yosys cell type '{other}' on cell '{cname}' (run `simplemap` in Yosys)"
+                            ));
+                        }
+                    };
 
-            let fanout = self.fanout_count.get(&nid).copied().unwrap_or(0);
-            let split_because_output =
-                self.output_net_ids.contains(&nid) && min_sop.cubes.len() >= 3;
-            let split_because_deep_chain = self.mult_input_nets.contains(&nid)
-                && min_sop.cubes.len() >= 11
-                && minimize_sop(&complement_sop(&min_sop)).cubes.len() >= 11;
-            if (fanout > 1
-                && (min_sop.cubes.len() >= NODE_SPLIT_CUBE_THRESHOLD || split_because_output))
-                || split_because_deep_chain
-            {
-                let node_name = self
-                    .net_human_names
-                    .get(&nid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("$n{nid}"));
-                let sig_id = self.ir.intern_signal(&node_name, SignalKind::CombNode)?;
-                self.ir.nodes.push(IrNode {
-                    signal: sig_id,
-                    expr: min_sop,
-                });
-                min_sop = Sop::var(sig_id, true);
+                    self.visiting.remove(&nid);
+                    let mut min_sop = minimize_sop(&raw_sop);
+
+                    let fanout = self.fanout_count.get(&nid).copied().unwrap_or(0);
+                    let split_because_output =
+                        self.output_net_ids.contains(&nid) && min_sop.cubes.len() >= 3;
+                    let split_because_deep_chain = self.mult_input_nets.contains(&nid)
+                        && min_sop.cubes.len() >= 11
+                        && try_complement_sop(&min_sop)
+                            .map(|s| minimize_sop(&s).cubes.len() >= 11)
+                            .unwrap_or(true);
+                    if (fanout > 1
+                        && (min_sop.cubes.len() >= NODE_SPLIT_CUBE_THRESHOLD
+                            || split_because_output))
+                        || split_because_deep_chain
+                    {
+                        let node_name = self
+                            .net_human_names
+                            .get(&nid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("$n{nid}"));
+                        let sig_id = self.ir.intern_unique_signal(
+                            &node_name,
+                            SignalKind::CombNode,
+                            nid,
+                        )?;
+                        self.ir.nodes.push(IrNode {
+                            signal: sig_id,
+                            expr: min_sop,
+                        });
+                        min_sop = Sop::var(sig_id, true);
+                    }
+
+                    self.memo.insert(nid, min_sop);
+                }
             }
 
-            self.memo.insert(nid, min_sop.clone());
-            Ok(min_sop)
+            self.memo
+                .get(&root_nid)
+                .cloned()
+                .ok_or_else(|| format!("internal error: net #{root_nid} was not evaluated"))
         }
     }
 
@@ -676,8 +849,8 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             visiting: BTreeSet::new(),
         };
 
-        for (reg_name, q_nid, cell, spec) in seq_cells {
-            let d_bit = parse_bit(&cell.connections["D"][0])?;
+        for (sig_id, q_nid, cname, cell, spec) in seq_cells {
+            let d_bit = conn_bit(cname, cell, "D")?;
             let d_sop = builder.eval_bit(d_bit)?;
 
             let clk_port = if cell.connections.contains_key("C") {
@@ -685,47 +858,47 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             } else {
                 "E"
             };
-            let raw_clk = builder.eval_bit(parse_bit(&cell.connections[clk_port][0])?)?;
+            let raw_clk = builder.eval_bit(conn_bit(cname, cell, clk_port)?)?;
             let clk_sop = if spec.clk_pos {
                 raw_clk
             } else {
-                complement_sop(&raw_clk)
+                try_complement_sop(&raw_clk)?
             };
 
             let ce = if spec.has_ce {
-                let raw_e = builder.eval_bit(parse_bit(&cell.connections["E"][0])?)?;
+                let raw_e = builder.eval_bit(conn_bit(cname, cell, "E")?)?;
                 Some(if spec.ce_pos {
                     raw_e
                 } else {
-                    complement_sop(&raw_e)
+                    try_complement_sop(&raw_e)?
                 })
             } else {
                 None
             };
 
             let (ar, ap) = if spec.has_sr {
-                let raw_s = builder.eval_bit(parse_bit(&cell.connections["S"][0])?)?;
-                let raw_r = builder.eval_bit(parse_bit(&cell.connections["R"][0])?)?;
+                let raw_s = builder.eval_bit(conn_bit(cname, cell, "S")?)?;
+                let raw_r = builder.eval_bit(conn_bit(cname, cell, "R")?)?;
                 let s_sop = if spec.sr_pos.0 {
                     raw_s
                 } else {
-                    complement_sop(&raw_s)
+                    try_complement_sop(&raw_s)?
                 };
                 let r_sop = if spec.sr_pos.1 {
                     raw_r
                 } else {
-                    complement_sop(&raw_r)
+                    try_complement_sop(&raw_r)?
                 };
                 (
                     if r_sop.is_zero() { None } else { Some(r_sop) },
                     if s_sop.is_zero() { None } else { Some(s_sop) },
                 )
             } else if spec.has_ar {
-                let raw_r = builder.eval_bit(parse_bit(&cell.connections["R"][0])?)?;
+                let raw_r = builder.eval_bit(conn_bit(cname, cell, "R")?)?;
                 let r_sop = if spec.ar_pos {
                     raw_r
                 } else {
-                    complement_sop(&raw_r)
+                    try_complement_sop(&raw_r)?
                 };
                 if spec.ar_val == Some(true) {
                     (None, if r_sop.is_zero() { None } else { Some(r_sop) })
@@ -754,7 +927,6 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 None
             };
 
-            let sig_id = builder.ir.signal_by_name[&reg_name];
             let reg_idx = builder.ir.registers.len();
             builder.ir.registers.push(IrRegister {
                 signal: sig_id,
@@ -764,14 +936,14 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 ce,
                 ar,
                 ap,
-                init: false,
+                init: net_init_attrs.get(&q_nid).copied(),
                 fast_input_pad,
             });
             reg_by_net.insert(q_nid, reg_idx);
         }
 
         // Synchronous reset flip-flops ($_SDFF* / $_SDFFE*): fold synchronous reset into D/CE mux
-        for (reg_name, q_nid, cell) in s_dff_cells {
+        for (sig_id, q_nid, cname, cell) in s_dff_cells {
             let suffix = cell
                 .cell_type
                 .trim_start_matches("$_SDFF")
@@ -791,22 +963,34 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
             let ce_pos = chars.get(3).map(|&c| c == 'P').unwrap_or(true);
             let ce_before_rst = cell.cell_type.starts_with("$_SDFFCE_");
 
-            let raw_d = builder.eval_bit(parse_bit(&cell.connections["D"][0])?)?;
-            let raw_c = builder.eval_bit(parse_bit(&cell.connections["C"][0])?)?;
-            let clk_sop = if clk_pos { raw_c } else { complement_sop(&raw_c) };
-            let raw_r = builder.eval_bit(parse_bit(&cell.connections["R"][0])?)?;
-            let r_sop = if rst_pos { raw_r } else { complement_sop(&raw_r) };
+            let raw_d = builder.eval_bit(conn_bit(cname, cell, "D")?)?;
+            let raw_c = builder.eval_bit(conn_bit(cname, cell, "C")?)?;
+            let clk_sop = if clk_pos {
+                raw_c
+            } else {
+                try_complement_sop(&raw_c)?
+            };
+            let raw_r = builder.eval_bit(conn_bit(cname, cell, "R")?)?;
+            let r_sop = if rst_pos {
+                raw_r
+            } else {
+                try_complement_sop(&raw_r)?
+            };
 
             let d_with_rst = if rst_val {
                 or_sop(&raw_d, &r_sop)
             } else {
-                and_sop(&raw_d, &complement_sop(&r_sop))
+                try_and_sop(&raw_d, &try_complement_sop(&r_sop)?)?
             };
             let d_min = minimize_sop(&d_with_rst);
 
             let ce = if has_ce {
-                let raw_e = builder.eval_bit(parse_bit(&cell.connections["E"][0])?)?;
-                let e_sop = if ce_pos { raw_e } else { complement_sop(&raw_e) };
+                let raw_e = builder.eval_bit(conn_bit(cname, cell, "E")?)?;
+                let e_sop = if ce_pos {
+                    raw_e
+                } else {
+                    try_complement_sop(&raw_e)?
+                };
                 let eff_ce = if ce_before_rst {
                     e_sop
                 } else {
@@ -817,7 +1001,6 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 None
             };
 
-            let sig_id = builder.ir.signal_by_name[&reg_name];
             let reg_idx = builder.ir.registers.len();
             builder.ir.registers.push(IrRegister {
                 signal: sig_id,
@@ -827,7 +1010,7 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                 ce,
                 ar: None,
                 ap: None,
-                init: false,
+                init: net_init_attrs.get(&q_nid).copied(),
                 fast_input_pad: None,
             });
             reg_by_net.insert(q_nid, reg_idx);
@@ -897,7 +1080,7 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                             for &(a_bit, e_bit) in tbufs {
                                 let a_sop = builder.eval_bit(a_bit)?;
                                 let e_sop = builder.eval_bit(e_bit)?;
-                                combined_data = or_sop(&combined_data, &and_sop(&a_sop, &e_sop));
+                                combined_data = or_sop(&combined_data, &try_and_sop(&a_sop, &e_sop)?);
                                 combined_oe = or_sop(&combined_oe, &e_sop);
                             }
                             builder.ir.outputs.push(IrOutput {
@@ -923,13 +1106,18 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                         });
                     } else {
                         let direct_reg = reg_by_net.get(&nid).copied();
-                        let data_sop = builder.eval_net(nid)?;
+                        let (data_sop, eff_bidir_fb) = if let Some(ridx) = direct_reg {
+                            let r_sig = builder.ir.registers[ridx].signal;
+                            (Sop::var(r_sig, true), bidir_fb)
+                        } else {
+                            (builder.eval_net(nid)?, bidir_fb)
+                        };
                         builder.ir.outputs.push(IrOutput {
                             name: out_name,
                             data: data_sop,
                             direct_reg,
                             oe: None,
-                            bidir_feedback_sig: bidir_fb,
+                            bidir_feedback_sig: eff_bidir_fb,
                             open_drain: false,
                             fast_slew: true,
                         });

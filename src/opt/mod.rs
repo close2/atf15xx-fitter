@@ -3,11 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{CpldIr, Cube, IrNode, MAX_SIGNALS, SignalKind, Sop, StorageKind, VarMask};
+use crate::ir::{CpldIr, Cube, IrNode, IrRegister, MAX_SIGNALS, SignalKind, Sop, StorageKind, VarMask};
+
+const MAX_SOP_WORK_BUDGET: usize = 32_768;
+const MAX_SOP_CUBE_CAP: usize = 4_096;
+const MAX_TAUTOLOGY_BUDGET: usize = 16_384;
 
 /// Logical OR of two SOP covers with single-cube containment cleanup.
 pub fn or_sop(a: &Sop, b: &Sop) -> Sop {
-    let mut cubes = Vec::with_capacity(a.cubes.len() + b.cubes.len());
+    let mut cubes = Vec::with_capacity(a.cubes.len().saturating_add(b.cubes.len()));
     cubes.extend_from_slice(&a.cubes);
     cubes.extend_from_slice(&b.cubes);
     Sop {
@@ -15,40 +19,77 @@ pub fn or_sop(a: &Sop, b: &Sop) -> Sop {
     }
 }
 
-/// Logical AND of two SOP covers via pairwise cube intersection + containment cleanup.
-pub fn and_sop(a: &Sop, b: &Sop) -> Sop {
+/// Bounded logical AND of two SOP covers via pairwise cube intersection + containment cleanup.
+pub fn try_and_sop(a: &Sop, b: &Sop) -> Result<Sop, String> {
     if a.is_zero() || b.is_zero() {
-        return Sop::zero();
+        return Ok(Sop::zero());
     }
     if a.is_one() {
-        return b.clone();
+        return Ok(b.clone());
     }
     if b.is_one() {
-        return a.clone();
+        return Ok(a.clone());
     }
-    let mut cubes = Vec::with_capacity(a.cubes.len() * b.cubes.len());
+    let prod_cap = a
+        .cubes
+        .len()
+        .checked_mul(b.cubes.len())
+        .ok_or_else(|| "SOP conjunction size overflow".to_string())?;
+    if prod_cap > MAX_SOP_WORK_BUDGET {
+        return Err(format!(
+            "SOP conjunction exceeded work budget ({} * {} > {MAX_SOP_WORK_BUDGET})",
+            a.cubes.len(),
+            b.cubes.len()
+        ));
+    }
+    let mut cubes = Vec::with_capacity(prod_cap.min(MAX_SOP_CUBE_CAP * 2));
     for ca in &a.cubes {
         for cb in &b.cubes {
             if let Some(prod) = ca.intersect(cb) {
                 cubes.push(prod);
+                if cubes.len() > MAX_SOP_CUBE_CAP * 4 {
+                    cubes = absorb_cubes(cubes);
+                    if cubes.len() > MAX_SOP_CUBE_CAP {
+                        return Err(format!(
+                            "SOP conjunction exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                            cubes.len()
+                        ));
+                    }
+                }
             }
         }
     }
     let absorbed = absorb_cubes(cubes);
-    if absorbed.len() > 24 {
-        minimize_sop(&Sop { cubes: absorbed })
-    } else {
-        Sop { cubes: absorbed }
+    if absorbed.len() > MAX_SOP_CUBE_CAP {
+        return Err(format!(
+            "SOP conjunction exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+            absorbed.len()
+        ));
     }
+    if absorbed.len() > 24 {
+        Ok(minimize_sop(&Sop { cubes: absorbed }))
+    } else {
+        Ok(Sop { cubes: absorbed })
+    }
+}
+
+/// Logical AND of two SOP covers via pairwise cube intersection + containment cleanup.
+pub fn and_sop(a: &Sop, b: &Sop) -> Sop {
+    try_and_sop(a, b).expect("and_sop exceeded cube/work budget")
+}
+
+/// Bounded logical XOR of two SOP covers (`A ^ B = (A & ~B) | (~A & B)`).
+pub fn try_xor_sop(a: &Sop, b: &Sop) -> Result<Sop, String> {
+    let na = try_complement_sop(a)?;
+    let nb = try_complement_sop(b)?;
+    let t1 = try_and_sop(a, &nb)?;
+    let t2 = try_and_sop(&na, b)?;
+    Ok(minimize_sop(&or_sop(&t1, &t2)))
 }
 
 /// Logical XOR of two SOP covers (`A ^ B = (A & ~B) | (~A & B)`).
 pub fn xor_sop(a: &Sop, b: &Sop) -> Sop {
-    let na = complement_sop(a);
-    let nb = complement_sop(b);
-    let t1 = and_sop(a, &nb);
-    let t2 = and_sop(&na, b);
-    minimize_sop(&or_sop(&t1, &t2))
+    try_xor_sop(a, b).expect("xor_sop exceeded cube/work budget")
 }
 
 /// Cofactor of `cubes` with respect to `cond` (`F |_{cond = 1}`).
@@ -70,8 +111,18 @@ pub fn cofactor_cubes(cubes: &[Cube], cond: Cube) -> Vec<Cube> {
     out
 }
 
-/// Exact unate-recursive Shannon tautology test (`F == 1` for all assignments).
+/// Exact unate-recursive Shannon tautology test (`F == 1` for all assignments),
+/// conservatively returning `false` if the recursion work budget is exhausted.
 pub fn is_tautology(cubes: &[Cube]) -> bool {
+    let mut budget = MAX_TAUTOLOGY_BUDGET;
+    is_tautology_bounded(cubes, &mut budget)
+}
+
+fn is_tautology_bounded(cubes: &[Cube], budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     if cubes.is_empty() {
         return false;
     }
@@ -106,7 +157,7 @@ pub fn is_tautology(cubes: &[Cube]) -> bool {
                 neg: c.pos,
             };
             let reduced = cofactor_cubes(cubes, opp);
-            return is_tautology(&reduced);
+            return is_tautology_bounded(&reduced, budget);
         }
     }
 
@@ -116,11 +167,11 @@ pub fn is_tautology(cubes: &[Cube]) -> bool {
     let neg_cond = Cube::tautology().with_lit(split_var, false);
 
     let f_pos = cofactor_cubes(cubes, pos_cond);
-    if !is_tautology(&f_pos) {
+    if !is_tautology_bounded(&f_pos, budget) {
         return false;
     }
     let f_neg = cofactor_cubes(cubes, neg_cond);
-    is_tautology(&f_neg)
+    is_tautology_bounded(&f_neg, budget)
 }
 
 fn pick_best_binate_var(cubes: &[Cube], mut mask: VarMask) -> usize {
@@ -147,20 +198,30 @@ fn pick_best_binate_var(cubes: &[Cube], mut mask: VarMask) -> usize {
     best_var
 }
 
-/// Unate-recursive Shannon complementation (`~F` as a minimized/absorbed SOP).
-pub fn complement_sop(sop: &Sop) -> Sop {
-    Sop {
-        cubes: complement_cubes(&sop.cubes),
-    }
+/// Bounded unate-recursive Shannon complementation (`~F` as a minimized/absorbed SOP).
+pub fn try_complement_sop(sop: &Sop) -> Result<Sop, String> {
+    let mut budget = MAX_SOP_WORK_BUDGET;
+    Ok(Sop {
+        cubes: complement_cubes_bounded(&sop.cubes, &mut budget)?,
+    })
 }
 
-fn complement_cubes(cubes: &[Cube]) -> Vec<Cube> {
+/// Unate-recursive Shannon complementation (`~F` as a minimized/absorbed SOP).
+pub fn complement_sop(sop: &Sop) -> Sop {
+    try_complement_sop(sop).expect("complement_sop exceeded cube/work budget")
+}
+
+fn complement_cubes_bounded(cubes: &[Cube], budget: &mut usize) -> Result<Vec<Cube>, String> {
+    if *budget == 0 {
+        return Err("SOP complementation exceeded recursion/work budget".to_string());
+    }
+    *budget -= 1;
     let cleaned = absorb_cubes(cubes.to_vec());
     if cleaned.is_empty() {
-        return vec![Cube::tautology()];
+        return Ok(vec![Cube::tautology()]);
     }
     if cleaned.iter().any(|c| c.is_tautology()) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if cleaned.len() == 1 {
         // De Morgan on single cube: ~(l1 & l2 & ...) = ~l1 | ~l2 | ...
@@ -174,7 +235,7 @@ fn complement_cubes(cubes: &[Cube]) -> Vec<Cube> {
         while let Some(v) = nm.pop_first() {
             out.push(Cube::tautology().with_lit(v, true));
         }
-        return out;
+        return Ok(out);
     }
 
     let mut all_pos = VarMask::ZERO;
@@ -193,8 +254,16 @@ fn complement_cubes(cubes: &[Cube]) -> Vec<Cube> {
     let f_pos = cofactor_cubes(&cleaned, Cube::tautology().with_lit(split_var, true));
     let f_neg = cofactor_cubes(&cleaned, Cube::tautology().with_lit(split_var, false));
 
-    let comp_pos = complement_cubes(&f_pos);
-    let comp_neg = complement_cubes(&f_neg);
+    let comp_pos = complement_cubes_bounded(&f_pos, budget)?;
+    let comp_neg = complement_cubes_bounded(&f_neg, budget)?;
+
+    if comp_pos.len().saturating_add(comp_neg.len()) > MAX_SOP_CUBE_CAP * 2 {
+        return Err(format!(
+            "SOP complementation exceeded cube limit ({} > {})",
+            comp_pos.len().saturating_add(comp_neg.len()),
+            MAX_SOP_CUBE_CAP * 2
+        ));
+    }
 
     let mut merged = Vec::with_capacity(comp_pos.len() + comp_neg.len());
     for c in comp_pos {
@@ -203,7 +272,14 @@ fn complement_cubes(cubes: &[Cube]) -> Vec<Cube> {
     for c in comp_neg {
         merged.push(c.with_lit(split_var, false));
     }
-    absorb_and_merge_d1(merged)
+    let out = absorb_and_merge_d1(merged);
+    if out.len() > MAX_SOP_CUBE_CAP {
+        return Err(format!(
+            "SOP complementation exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// Remove contradictions, duplicates, and cubes covered by smaller cubes (Single-Cube Containment).
@@ -341,18 +417,25 @@ impl ConeRealization {
     }
 }
 
-/// Select the minimum-product-term hardware realization for a combinational function `target`.
-pub fn synthesize_comb_cone(target: &Sop) -> ConeRealization {
+/// Select the minimum-product-term hardware realization for a combinational function `target`,
+/// optionally constraining `xor_invert_on` (required when a register has an explicit power-on init).
+pub fn try_synthesize_comb_cone_filtered(
+    target: &Sop,
+    req_xor_invert_on: Option<bool>,
+) -> Result<ConeRealization, String> {
     let min_pos = minimize_sop(target);
-    let min_neg = minimize_sop(&complement_sop(&min_pos));
 
     // Baseline 1: Active-high (`xor_invert = on`: `XT = !(sum ^ 1) = sum`)
-    let mut best = ConeRealization {
+    let cand_pos = ConeRealization {
         sum_cubes: min_pos.cubes.clone(),
         xor_pt2_cube: None,
         use_tff: false,
         xor_invert_on: true,
     };
+
+    if req_xor_invert_on == Some(true) {
+        return Ok(cand_pos);
+    }
 
     let is_better = |cand: &ConeRealization, cur: &ConeRealization| -> bool {
         let c_pt = cand.total_pterms();
@@ -368,108 +451,177 @@ pub fn synthesize_comb_cone(target: &Sop) -> ConeRealization {
         cand.xor_invert_on && !cur.xor_invert_on
     };
 
-    // Baseline 2: Active-low (`xor_invert = off`: `XT = (sum ^ 1) = !sum`)
-    let cand_neg = ConeRealization {
-        sum_cubes: min_neg.cubes.clone(),
-        xor_pt2_cube: None,
-        use_tff: false,
-        xor_invert_on: false,
+    let min_neg_opt = match req_xor_invert_on {
+        Some(false) => Some(minimize_sop(&try_complement_sop(&min_pos)?)),
+        None => try_complement_sop(&min_pos).ok().map(|s| minimize_sop(&s)),
+        Some(true) => unreachable!(),
     };
-    if is_better(&cand_neg, &best) {
-        best = cand_neg;
-    }
 
-    // Candidate 3: Hardware PT2-XOR bi-decomposition (`XT = sum ^ pt2`, `xor_invert = off`, `pt2_mux = xor`)
-    if best.total_pterms() >= 2 && best.used_vars_mask().count_ones() <= 16 {
-        let mut candidate_pt2s: Vec<Cube> = Vec::new();
-        let mut vm = best.used_vars_mask();
-        while let Some(v) = vm.pop_first() {
-            candidate_pt2s.push(Cube::tautology().with_lit(v, true));
-            candidate_pt2s.push(Cube::tautology().with_lit(v, false));
-        }
-        for c in min_pos.cubes.iter().take(6) {
-            candidate_pt2s.push(*c);
-        }
-        for c in min_neg.cubes.iter().take(6) {
-            candidate_pt2s.push(*c);
-        }
-        candidate_pt2s.sort();
-        candidate_pt2s.dedup();
+    let mut best = match &min_neg_opt {
+        Some(min_neg) if req_xor_invert_on == Some(false) => ConeRealization {
+            sum_cubes: min_neg.cubes.clone(),
+            xor_pt2_cube: None,
+            use_tff: false,
+            xor_invert_on: false,
+        },
+        _ => cand_pos,
+    };
 
-        for m_cube in candidate_pt2s {
-            if m_cube.is_tautology() {
-                continue;
-            }
-            let m_sop = Sop {
-                cubes: vec![m_cube],
-            };
-            let rem = xor_sop(&min_pos, &m_sop);
-            let cand_xor = ConeRealization {
-                sum_cubes: rem.cubes,
-                xor_pt2_cube: Some(m_cube),
+    if let Some(ref min_neg) = min_neg_opt {
+        if req_xor_invert_on.is_none() {
+            // Baseline 2: Active-low (`xor_invert = off`: `XT = (sum ^ 1) = !sum`)
+            let cand_neg = ConeRealization {
+                sum_cubes: min_neg.cubes.clone(),
+                xor_pt2_cube: None,
                 use_tff: false,
                 xor_invert_on: false,
             };
-            if is_better(&cand_xor, &best) {
-                best = cand_xor;
+            if is_better(&cand_neg, &best) {
+                best = cand_neg;
+            }
+        }
+
+        // Candidate 3: Hardware PT2-XOR bi-decomposition (`XT = sum ^ pt2`, `xor_invert = off`, `pt2_mux = xor`)
+        if best.total_pterms() >= 2 && best.used_vars_mask().count_ones() <= 16 {
+            let mut candidate_pt2s: Vec<Cube> = Vec::new();
+            let mut vm = best.used_vars_mask();
+            while let Some(v) = vm.pop_first() {
+                candidate_pt2s.push(Cube::tautology().with_lit(v, true));
+                candidate_pt2s.push(Cube::tautology().with_lit(v, false));
+            }
+            for c in min_pos.cubes.iter().take(6) {
+                candidate_pt2s.push(*c);
+            }
+            for c in min_neg.cubes.iter().take(6) {
+                candidate_pt2s.push(*c);
+            }
+            candidate_pt2s.sort();
+            candidate_pt2s.dedup();
+
+            for m_cube in candidate_pt2s {
+                if m_cube.is_tautology() {
+                    continue;
+                }
+                let m_sop = Sop {
+                    cubes: vec![m_cube],
+                };
+                if let Ok(rem) = try_xor_sop(&min_pos, &m_sop) {
+                    let cand_xor = ConeRealization {
+                        sum_cubes: rem.cubes,
+                        xor_pt2_cube: Some(m_cube),
+                        use_tff: false,
+                        xor_invert_on: false,
+                    };
+                    if is_better(&cand_xor, &best) {
+                        best = cand_xor;
+                    }
+                }
             }
         }
     }
 
-    best
+    Ok(best)
 }
 
-/// Select the minimum-product-term hardware realization for a sequential element (`D`, `~D`, `T`, `~T`, or `D_sum ^ PT2`).
-pub fn synthesize_reg_cone(kind: StorageKind, reg_sig: usize, data: &Sop) -> ConeRealization {
+/// Select the minimum-product-term hardware realization for a combinational function `target`,
+/// optionally constraining `xor_invert_on`.
+pub fn synthesize_comb_cone_filtered(
+    target: &Sop,
+    req_xor_invert_on: Option<bool>,
+) -> ConeRealization {
+    try_synthesize_comb_cone_filtered(target, req_xor_invert_on)
+        .expect("synthesize_comb_cone_filtered exceeded cube/work budget")
+}
+
+/// Select the minimum-product-term hardware realization for a combinational function `target`.
+pub fn synthesize_comb_cone(target: &Sop) -> ConeRealization {
+    synthesize_comb_cone_filtered(target, None)
+}
+
+/// Select the minimum-product-term hardware realization for a sequential element
+/// (`D`, `~D`, `T`, `~T`, or `D_sum ^ PT2`), honoring `required_init` (`xor_invert = "on"`
+/// iff `reset = "GND"` / power-up `0`; `xor_invert = "off"` iff `reset = "VCC"` / power-up `1`).
+pub fn try_synthesize_reg_cone(
+    kind: StorageKind,
+    reg_sig: usize,
+    data: &Sop,
+    required_init: Option<bool>,
+) -> Result<ConeRealization, String> {
     let q_sop = Sop::var(reg_sig, true);
     // Normalize to effective next-state D(Q, X)
     let d_eff = match kind {
         StorageKind::Dff | StorageKind::Latch => minimize_sop(data),
-        StorageKind::Tff => xor_sop(data, &q_sop),
+        StorageKind::Tff => try_xor_sop(data, &q_sop)?,
     };
 
-    let mut best = synthesize_comb_cone(&d_eff);
+    let req_xor_invert_on = required_init.map(|init_val| !init_val);
+    let mut best = try_synthesize_comb_cone_filtered(&d_eff, req_xor_invert_on)?;
 
     // Latches cannot use T-FF feedback (`ff_qn` through transparent latch oscillates!)
     if kind != StorageKind::Latch {
-        // Test T-FF active-high (`xor_b_mux = ff_qn, xor_invert = on`: `XT = !(sum ^ ~Q) = sum ^ Q == D_eff => sum = D_eff ^ Q`)
-        let t_pos = xor_sop(&d_eff, &q_sop);
-        let cand_t_pos = ConeRealization {
-            sum_cubes: t_pos.cubes.clone(),
-            xor_pt2_cube: None,
-            use_tff: true,
-            xor_invert_on: true,
-        };
-        if cand_t_pos.total_pterms() < best.total_pterms()
-            || (cand_t_pos.total_pterms() == best.total_pterms()
-                && cand_t_pos.used_vars_mask().count_ones() < best.used_vars_mask().count_ones())
-        {
-            best = cand_t_pos;
-        }
+        if let Ok(t_pos) = try_xor_sop(&d_eff, &q_sop) {
+            if req_xor_invert_on != Some(false) {
+                // Test T-FF active-high (`xor_b_mux = ff_qn, xor_invert = on`: `XT = sum ^ Q == D_eff`)
+                let cand_t_pos = ConeRealization {
+                    sum_cubes: t_pos.cubes.clone(),
+                    xor_pt2_cube: None,
+                    use_tff: true,
+                    xor_invert_on: true,
+                };
+                if cand_t_pos.total_pterms() < best.total_pterms()
+                    || (cand_t_pos.total_pterms() == best.total_pterms()
+                        && cand_t_pos.used_vars_mask().count_ones()
+                            < best.used_vars_mask().count_ones())
+                {
+                    best = cand_t_pos;
+                }
+            }
 
-        // Test T-FF active-low (`xor_b_mux = ff_qn, xor_invert = off`: `XT = (sum ^ ~Q) = (~sum) ^ Q == D_eff => sum = ~(D_eff ^ Q)`)
-        let t_neg = minimize_sop(&complement_sop(&t_pos));
-        let cand_t_neg = ConeRealization {
-            sum_cubes: t_neg.cubes,
-            xor_pt2_cube: None,
-            use_tff: true,
-            xor_invert_on: false,
-        };
-        if cand_t_neg.total_pterms() < best.total_pterms()
-            || (cand_t_neg.total_pterms() == best.total_pterms()
-                && cand_t_neg.used_vars_mask().count_ones() < best.used_vars_mask().count_ones())
-        {
-            best = cand_t_neg;
+            if req_xor_invert_on != Some(true) {
+                // Test T-FF active-low (`xor_b_mux = ff_qn, xor_invert = off`: `XT = (~sum) ^ Q == D_eff`)
+                if let Ok(raw_t_neg) = try_complement_sop(&t_pos) {
+                    let t_neg = minimize_sop(&raw_t_neg);
+                    let cand_t_neg = ConeRealization {
+                        sum_cubes: t_neg.cubes,
+                        xor_pt2_cube: None,
+                        use_tff: true,
+                        xor_invert_on: false,
+                    };
+                    if cand_t_neg.total_pterms() < best.total_pterms()
+                        || (cand_t_neg.total_pterms() == best.total_pterms()
+                            && cand_t_neg.used_vars_mask().count_ones()
+                                < best.used_vars_mask().count_ones())
+                    {
+                        best = cand_t_neg;
+                    }
+                }
+            }
         }
     }
 
-    best
+    Ok(best)
 }
 
-fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replacement: &Sop) -> Sop {
+/// Select the minimum-product-term hardware realization for a sequential element.
+pub fn synthesize_reg_cone(
+    kind: StorageKind,
+    reg_sig: usize,
+    data: &Sop,
+    required_init: Option<bool>,
+) -> ConeRealization {
+    try_synthesize_reg_cone(kind, reg_sig, data, required_init)
+        .expect("synthesize_reg_cone exceeded cube/work budget")
+}
+
+fn try_substitute_var_in_sop(
+    sop: &Sop,
+    var: usize,
+    replacement: &Sop,
+    neg_replacement: &Sop,
+) -> Result<Sop, String> {
     let bit = VarMask::bit(var);
     if (sop.used_vars_mask() & bit).is_empty() {
-        return sop.clone();
+        return Ok(sop.clone());
     }
     let mut accum = Sop::zero();
     for c in &sop.cubes {
@@ -480,7 +632,7 @@ fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replaceme
                     neg: c.neg,
                 }],
             };
-            accum = or_sop(&accum, &and_sop(&rest, replacement));
+            accum = or_sop(&accum, &try_and_sop(&rest, replacement)?);
         } else if !(c.neg & bit).is_empty() {
             let rest = Sop {
                 cubes: vec![Cube {
@@ -488,12 +640,31 @@ fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replaceme
                     neg: c.neg & !bit,
                 }],
             };
-            accum = or_sop(&accum, &and_sop(&rest, neg_replacement));
+            accum = or_sop(&accum, &try_and_sop(&rest, neg_replacement)?);
         } else {
             accum = or_sop(&accum, &Sop { cubes: vec![*c] });
         }
+        if accum.cubes.len() > MAX_SOP_CUBE_CAP {
+            return Err("SOP substitution exceeded cube limit".to_string());
+        }
     }
-    minimize_sop(&accum)
+    Ok(minimize_sop(&accum))
+}
+
+fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replacement: &Sop) -> Sop {
+    try_substitute_var_in_sop(sop, var, replacement, neg_replacement)
+        .expect("substitute_var_in_sop exceeded cube/work budget")
+}
+
+fn fold_zero_ce(reg: &mut IrRegister) {
+    if reg.ce.as_ref().map(|c| c.is_zero()).unwrap_or(false) {
+        reg.data = match reg.kind {
+            StorageKind::Tff => Sop::zero(),
+            StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+        };
+        reg.ce = None;
+        reg.fast_input_pad = None;
+    }
 }
 
 /// Optimize `CpldIr` in-place:
@@ -503,6 +674,13 @@ fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replaceme
 /// 3. Legalize multi-cube `CE` / `AR` / `AP` / `OE` control cones into 1-cube forms (folding complex
 ///    `CE` into `D` or allocating auxiliary buried nodes for multi-cube `AR`/`AP`/`OE`).
 pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
+    optimize_ir_with_init(ir, None)
+}
+
+pub fn optimize_ir_with_init(
+    ir: &mut CpldIr,
+    power_up_reset: Option<bool>,
+) -> Result<(), String> {
     for node in &mut ir.nodes {
         node.expr = minimize_sop(&node.expr);
     }
@@ -515,6 +693,7 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                 reg.ce = None;
             }
         }
+        fold_zero_ce(reg);
         if let Some(ref mut ar) = reg.ar {
             *ar = minimize_sop(ar);
             if ar.is_zero() {
@@ -548,23 +727,34 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             1 + (n - slots).div_ceil(5)
         }
     };
-    let reg_mc_cost = |reg: &crate::ir::IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> usize {
+    let reg_mc_cost = |reg: &IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> Result<usize, String> {
         let (eff_d, has_pt_ce) = match ce_opt {
             None => (d_sop.clone(), false),
+            Some(ce_s) if ce_s.is_zero() => (
+                match reg.kind {
+                    StorageKind::Tff => Sop::zero(),
+                    StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                },
+                false,
+            ),
+            Some(ce_s) if ce_s.is_one() => (d_sop.clone(), false),
             Some(ce_s) if ce_s.cubes.len() <= 1 => (d_sop.clone(), true),
             Some(ce_s) => {
                 let folded = match reg.kind {
-                    StorageKind::Tff => minimize_sop(&and_sop(ce_s, d_sop)),
+                    StorageKind::Tff => minimize_sop(&try_and_sop(ce_s, d_sop)?),
                     StorageKind::Dff | StorageKind::Latch => {
                         let q = Sop::var(reg.signal, true);
-                        let nce = complement_sop(ce_s);
-                        minimize_sop(&or_sop(&and_sop(ce_s, d_sop), &and_sop(&nce, &q)))
+                        let nce = try_complement_sop(ce_s)?;
+                        minimize_sop(&or_sop(
+                            &try_and_sop(ce_s, d_sop)?,
+                            &try_and_sop(&nce, &q)?,
+                        ))
                     }
                 };
                 (folded, false)
             }
         };
-        let real = synthesize_reg_cone(reg.kind, reg.signal, &eff_d);
+        let real = try_synthesize_reg_cone(reg.kind, reg.signal, &eff_d, reg.init.or(power_up_reset))?;
         let mut slots = 5usize;
         if real.xor_pt2_cube.is_some() {
             slots = slots.saturating_sub(1);
@@ -576,31 +766,16 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             slots = slots.saturating_sub(1);
         }
         let n = real.sum_cubes.len();
-        if n <= slots {
+        Ok(if n <= slots {
             1
         } else {
             1 + (n - slots).div_ceil(5)
-        }
+        })
     };
 
     // Fixed-point ΔMC <= 0 node-collapsing + dead-node elimination!
     // Collapses any non-recursive intermediate `CombNode` whenever eliminating it keeps total
     // macrocell demand `<=` current macrocell demand (strictly reducing UIM fan-in and tLAD levels).
-    let output_direct_sigs: VarMask = ir
-        .outputs
-        .iter()
-        .filter_map(|o| {
-            if o.data.cubes.len() == 1
-                && o.data.cubes[0].literal_count() == 1
-                && o.data.cubes[0].neg.is_empty()
-            {
-                Some(o.data.cubes[0].pos)
-            } else {
-                None
-            }
-        })
-        .fold(VarMask::ZERO, |a, b| a | b);
-
     loop {
         let mut changed = false;
 
@@ -611,12 +786,16 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             let sig = ir.nodes[idx_cse].signal;
             ir.nodes[idx_cse].expr = minimize_sop(&ir.nodes[idx_cse].expr);
             let cubes = ir.nodes[idx_cse].expr.cubes.clone();
-            let neg_cubes = minimize_sop(&complement_sop(&ir.nodes[idx_cse].expr)).cubes;
+            let neg_cubes_opt = try_complement_sop(&ir.nodes[idx_cse].expr)
+                .ok()
+                .map(|s| minimize_sop(&s).cubes);
 
             let replacement_opt = if let Some(&(canon_sig, pol)) = canonical_nodes.get(&cubes) {
                 Some((canon_sig, pol))
-            } else if let Some(&(canon_sig, pol)) = canonical_nodes.get(&neg_cubes) {
-                Some((canon_sig, !pol))
+            } else if let Some(ref neg_cubes) = neg_cubes_opt {
+                canonical_nodes
+                    .get(neg_cubes)
+                    .map(|&(canon_sig, pol)| (canon_sig, !pol))
             } else {
                 None
             };
@@ -625,6 +804,21 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                 let rep_pos = Sop::var(canon_sig, pol);
                 let rep_neg = Sop::var(canon_sig, !pol);
                 let bit = VarMask::bit(sig);
+                let mut cse_ok = true;
+                for (j, other) in ir.nodes.iter().enumerate() {
+                    if j != idx_cse
+                        && !(other.expr.used_vars_mask() & bit).is_empty()
+                        && try_substitute_var_in_sop(&other.expr, sig, &rep_pos, &rep_neg).is_err()
+                    {
+                        cse_ok = false;
+                        break;
+                    }
+                }
+                if !cse_ok {
+                    canonical_nodes.insert(cubes, (sig, true));
+                    idx_cse += 1;
+                    continue;
+                }
                 for (j, other) in ir.nodes.iter_mut().enumerate() {
                     if j != idx_cse && !(other.expr.used_vars_mask() & bit).is_empty() {
                         other.expr = substitute_var_in_sop(&other.expr, sig, &rep_pos, &rep_neg);
@@ -688,6 +882,23 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             changed = true;
         }
 
+        // Recompute output-merged signals after CSE so renamed direct output nodes stay protected
+        let output_direct_sigs: VarMask = ir
+            .outputs
+            .iter()
+            .filter_map(|o| {
+                if o.direct_reg.is_none()
+                    && o.data.cubes.len() == 1
+                    && o.data.cubes[0].literal_count() == 1
+                    && o.data.cubes[0].neg.is_empty()
+                {
+                    Some(o.data.cubes[0].pos)
+                } else {
+                    None
+                }
+            })
+            .fold(VarMask::ZERO, |a, b| a | b);
+
         let mut i = 0;
         while i < ir.nodes.len() {
             let sig = ir.nodes[i].signal;
@@ -702,7 +913,10 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                 i += 1;
                 continue;
             }
-            let neg_expr = complement_sop(&expr);
+            let Ok(neg_expr) = try_complement_sop(&expr) else {
+                i += 1;
+                continue;
+            };
             if neg_expr.cubes.len() > 12 {
                 i += 1;
                 continue;
@@ -715,7 +929,11 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             for (j, other) in ir.nodes.iter().enumerate() {
                 if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
                     mc_before += comb_mc_cost(&other.expr, 5);
-                    let sub = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                    let Ok(sub) = try_substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr)
+                    else {
+                        ok = false;
+                        break;
+                    };
                     if sub.cubes.len() > 35 {
                         ok = false;
                         break;
@@ -732,24 +950,43 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                         .map(|c| !(c.used_vars_mask() & bit).is_empty())
                         .unwrap_or(false);
                     if touches_d || touches_ce {
-                        mc_before += reg_mc_cost(reg, &reg.data, &reg.ce);
+                        let Ok(b_cost) = reg_mc_cost(reg, &reg.data, &reg.ce) else {
+                            ok = false;
+                            break;
+                        };
+                        mc_before += b_cost;
                         let sub_d = if touches_d {
-                            substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr)
+                            match try_substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                         } else {
                             reg.data.clone()
                         };
-                        let sub_ce = reg.ce.as_ref().map(|c| {
-                            if touches_ce {
-                                substitute_var_in_sop(c, sig, &expr, &neg_expr)
-                            } else {
-                                c.clone()
+                        let sub_ce = match reg.ce.as_ref() {
+                            Some(c) if touches_ce => {
+                                match try_substitute_var_in_sop(c, sig, &expr, &neg_expr) {
+                                    Ok(s) => Some(s),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
                             }
-                        });
+                            other => other.cloned(),
+                        };
                         if sub_d.cubes.len() > 20 {
                             ok = false;
                             break;
                         }
-                        mc_after += reg_mc_cost(reg, &sub_d, &sub_ce);
+                        let Ok(a_cost) = reg_mc_cost(reg, &sub_d, &sub_ce) else {
+                            ok = false;
+                            break;
+                        };
+                        mc_after += a_cost;
                     }
                     for ctrl in [&reg.clk]
                         .into_iter()
@@ -757,7 +994,11 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                         .chain(reg.ap.iter())
                     {
                         if !(ctrl.used_vars_mask() & bit).is_empty() {
-                            let sub = substitute_var_in_sop(ctrl, sig, &expr, &neg_expr);
+                            let Ok(sub) = try_substitute_var_in_sop(ctrl, sig, &expr, &neg_expr)
+                            else {
+                                ok = false;
+                                break;
+                            };
                             if sub.cubes.len() > 1 {
                                 ok = false;
                                 break;
@@ -774,7 +1015,11 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                     if out.direct_reg.is_none() && !(out.data.used_vars_mask() & bit).is_empty() {
                         let base_slots = if out.oe.is_some() { 4 } else { 5 };
                         mc_before += comb_mc_cost(&out.data, base_slots);
-                        let sub = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                        let Ok(sub) = try_substitute_var_in_sop(&out.data, sig, &expr, &neg_expr)
+                        else {
+                            ok = false;
+                            break;
+                        };
                         if sub.cubes.len() > 20 {
                             ok = false;
                             break;
@@ -783,7 +1028,11 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                     }
                     if let Some(ref oe) = out.oe {
                         if !(oe.used_vars_mask() & bit).is_empty() {
-                            let sub = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                            let Ok(sub) = try_substitute_var_in_sop(oe, sig, &expr, &neg_expr)
+                            else {
+                                ok = false;
+                                break;
+                            };
                             if sub.cubes.len() > 1 {
                                 ok = false;
                                 break;
@@ -883,7 +1132,12 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
         let id = if let Some(reused) = free_comb_ids.pop() {
             let old_name = std::mem::take(&mut signals[reused].name);
             sig_map.remove(&old_name);
-            let name = format!("${prefix}_{reused}");
+            let mut name = format!("${prefix}_{reused}");
+            let mut k = 0usize;
+            while sig_map.contains_key(&name) {
+                name = format!("${prefix}_{reused}_{k}");
+                k += 1;
+            }
             signals[reused].name = name.clone();
             sig_map.insert(name, reused);
             reused
@@ -892,7 +1146,12 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             if new_id >= MAX_SIGNALS {
                 return Err(format!("exceeded {MAX_SIGNALS} internal signal limit while factoring control terms"));
             }
-            let name = format!("${prefix}_{new_id}");
+            let mut name = format!("${prefix}_{new_id}");
+            let mut k = 0usize;
+            while sig_map.contains_key(&name) {
+                name = format!("${prefix}_{new_id}_{k}");
+                k += 1;
+            }
             signals.push(crate::ir::IrSignal {
                 id: new_id,
                 name: name.clone(),
@@ -910,17 +1169,23 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
     };
 
     for reg in &mut ir.registers {
+        fold_zero_ce(reg);
         if let Some(ref ce) = reg.ce.clone() {
-            if ce.cubes.len() > 1 {
+            if ce.is_one() {
+                reg.ce = None;
+            } else if ce.cubes.len() > 1 {
                 // Fold multi-cube CE into data: for TFF `T' = CE & T`, for DFF `D' = (CE & D) | (~CE & Q)`
                 match reg.kind {
                     StorageKind::Tff => {
-                        reg.data = minimize_sop(&and_sop(ce, &reg.data));
+                        reg.data = minimize_sop(&try_and_sop(ce, &reg.data)?);
                     }
                     StorageKind::Dff | StorageKind::Latch => {
                         let q = Sop::var(reg.signal, true);
-                        let nce = complement_sop(ce);
-                        reg.data = minimize_sop(&or_sop(&and_sop(ce, &reg.data), &and_sop(&nce, &q)));
+                        let nce = try_complement_sop(ce)?;
+                        reg.data = minimize_sop(&or_sop(
+                            &try_and_sop(ce, &reg.data)?,
+                            &try_and_sop(&nce, &q)?,
+                        ));
                     }
                 }
                 reg.ce = None;
@@ -1114,12 +1379,16 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
             if sop.cubes.len() <= MAX_SOP_CUBES {
                 return Ok(());
             }
-            let neg = minimize_sop(&complement_sop(sop));
-            if neg.cubes.len() <= MAX_SOP_CUBES {
-                return Ok(());
+            let neg_opt = try_complement_sop(sop).ok().map(|s| minimize_sop(&s));
+            if let Some(ref neg) = neg_opt {
+                if neg.cubes.len() <= MAX_SOP_CUBES {
+                    return Ok(());
+                }
             }
-            let invert_back = neg.cubes.len() < sop.cubes.len();
-            let mut work = if invert_back { neg } else { sop.clone() };
+            let (invert_back, mut work) = match neg_opt {
+                Some(neg) if neg.cubes.len() < sop.cubes.len() => (true, neg),
+                _ => (false, sop.clone()),
+            };
             while work.cubes.len() > MAX_SOP_CUBES {
                 let split_at = 20.min(work.cubes.len() - 1);
                 let group_cubes = work.cubes[..split_at].to_vec();
@@ -1129,11 +1398,13 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                 rem_cubes.push(h_sop.cubes[0]);
                 work = minimize_sop(&Sop { cubes: rem_cubes });
             }
-            *sop = if invert_back {
-                minimize_sop(&complement_sop(&work))
+            if invert_back {
+                let h_sop = alloc(&work, "wide_inv")?;
+                let h_id = h_sop.cubes[0].pos.first_var().unwrap();
+                *sop = Sop::var(h_id, false);
             } else {
-                work
-            };
+                *sop = work;
+            }
             Ok(())
         };
 
@@ -1167,11 +1438,12 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
                 .any(|c| (c.literal_count() as usize) > MAX_CUBE_LITS);
             let has_wide_sop = (reg.data.used_vars_mask().count_ones() as usize) > MAX_SOP_VARS;
             if has_wide_cube || has_wide_sop {
-                let t_sop = xor_sop(&reg.data, &Sop::var(reg.signal, true));
-                if t_sop.cubes.len() < reg.data.cubes.len() {
-                    reg.kind = StorageKind::Tff;
-                    reg.data = t_sop;
-                    reg.fast_input_pad = None;
+                if let Ok(t_sop) = try_xor_sop(&reg.data, &Sop::var(reg.signal, true)) {
+                    if t_sop.cubes.len() < reg.data.cubes.len() {
+                        reg.kind = StorageKind::Tff;
+                        reg.data = t_sop;
+                        reg.fast_input_pad = None;
+                    }
                 }
             }
         }
@@ -1187,8 +1459,15 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
         factor_wide_cubes(&mut reg.data, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         partition_wide_sop(&mut reg.data, &mut alloc)?;
         split_oversized_sop(&mut reg.data, &mut alloc)?;
+        factor_wide_cubes(&mut reg.clk, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         if let Some(ref mut ce) = reg.ce {
             factor_wide_cubes(ce, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+        }
+        if let Some(ref mut ar) = reg.ar {
+            factor_wide_cubes(ar, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
+        }
+        if let Some(ref mut ap) = reg.ap {
+            factor_wide_cubes(ap, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         }
     }
 
@@ -1224,6 +1503,15 @@ pub fn flatten_critical_paths_for_speed(
     target_max_mcs: usize,
     locked_out_cube_caps: &BTreeMap<usize, usize>,
 ) -> Result<(), String> {
+    flatten_critical_paths_for_speed_with_init(ir, target_max_mcs, locked_out_cube_caps, None)
+}
+
+pub fn flatten_critical_paths_for_speed_with_init(
+    ir: &mut CpldIr,
+    target_max_mcs: usize,
+    locked_out_cube_caps: &BTreeMap<usize, usize>,
+    power_up_reset: Option<bool>,
+) -> Result<(), String> {
     const MAX_SPEED_SUM_CUBES: usize = 25;
     const MAX_SPEED_VARS: usize = 22;
     const MAX_SPEED_CUBE_LITS: usize = 16;
@@ -1241,23 +1529,39 @@ pub fn flatten_critical_paths_for_speed(
     };
 
     let reg_mc_cost_no_flb =
-        |reg: &crate::ir::IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> (usize, usize) {
+        |reg: &IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> Result<(usize, usize), String> {
             let (eff_d, has_pt_ce) = match ce_opt {
                 None => (d_sop.clone(), false),
+                Some(ce_s) if ce_s.is_zero() => (
+                    match reg.kind {
+                        StorageKind::Tff => Sop::zero(),
+                        StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                    },
+                    false,
+                ),
+                Some(ce_s) if ce_s.is_one() => (d_sop.clone(), false),
                 Some(ce_s) if ce_s.cubes.len() <= 1 => (d_sop.clone(), true),
                 Some(ce_s) => {
                     let folded = match reg.kind {
-                        StorageKind::Tff => minimize_sop(&and_sop(ce_s, d_sop)),
+                        StorageKind::Tff => minimize_sop(&try_and_sop(ce_s, d_sop)?),
                         StorageKind::Dff | StorageKind::Latch => {
                             let q = Sop::var(reg.signal, true);
-                            let nce = complement_sop(ce_s);
-                            minimize_sop(&or_sop(&and_sop(ce_s, d_sop), &and_sop(&nce, &q)))
+                            let nce = try_complement_sop(ce_s)?;
+                            minimize_sop(&or_sop(
+                                &try_and_sop(ce_s, d_sop)?,
+                                &try_and_sop(&nce, &q)?,
+                            ))
                         }
                     };
                     (folded, false)
                 }
             };
-            let real = synthesize_reg_cone(reg.kind, reg.signal, &eff_d);
+            let real = try_synthesize_reg_cone(
+                reg.kind,
+                reg.signal,
+                &eff_d,
+                reg.init.or(power_up_reset),
+            )?;
             let mut slots = 5usize;
             if real.xor_pt2_cube.is_some() {
                 slots = slots.saturating_sub(1);
@@ -1281,10 +1585,10 @@ pub fn flatten_critical_paths_for_speed(
             } else {
                 1 + (n - slots).div_ceil(5)
             };
-            (mcs, n)
+            Ok((mcs, n))
         };
 
-    let estimate_mcs = |cur_ir: &CpldIr| -> usize {
+    let estimate_mcs = |cur_ir: &CpldIr| -> Result<usize, String> {
         let mut node_by_sig = BTreeMap::new();
         for (idx, n) in cur_ir.nodes.iter().enumerate() {
             node_by_sig.insert(n.signal, idx);
@@ -1317,9 +1621,9 @@ pub fn flatten_critical_paths_for_speed(
             }
         }
         for r in &cur_ir.registers {
-            total += reg_mc_cost_no_flb(r, &r.data, &r.ce).0;
+            total += reg_mc_cost_no_flb(r, &r.data, &r.ce)?.0;
         }
-        total
+        Ok(total)
     };
 
     loop {
@@ -1351,7 +1655,7 @@ pub fn flatten_critical_paths_for_speed(
             break;
         }
 
-        let cur_mcs = estimate_mcs(ir);
+        let cur_mcs = estimate_mcs(ir)?;
         let n_nodes = ir.nodes.len();
         let mut node_by_sig = BTreeMap::new();
         for (idx, n) in ir.nodes.iter().enumerate() {
@@ -1581,7 +1885,10 @@ pub fn flatten_critical_paths_for_speed(
                 }
             }
             let neg_expr = if needs_neg {
-                let ne = minimize_sop(&complement_sop(&expr));
+                let Ok(raw_ne) = try_complement_sop(&expr) else {
+                    continue;
+                };
+                let ne = minimize_sop(&raw_ne);
                 if ne.cubes.len() > MAX_SPEED_SUM_CUBES {
                     continue;
                 }
@@ -1593,7 +1900,11 @@ pub fn flatten_critical_paths_for_speed(
             let mut ok = true;
             for (j, other) in ir.nodes.iter().enumerate() {
                 if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
-                    let sub = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                    let Ok(sub) = try_substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr)
+                    else {
+                        ok = false;
+                        break;
+                    };
                     if (sub.used_vars_mask().count_ones() as usize) > MAX_SPEED_VARS
                         || !max_lits_ok(&sub)
                         || comb_mc_cost_no_flb(&sub, 5).1 > MAX_SPEED_SUM_CUBES
@@ -1611,7 +1922,11 @@ pub fn flatten_critical_paths_for_speed(
                         .chain(reg.ap.iter())
                     {
                         if !(ctrl.used_vars_mask() & bit).is_empty() {
-                            let sub = substitute_var_in_sop(ctrl, sig, &expr, &neg_expr);
+                            let Ok(sub) = try_substitute_var_in_sop(ctrl, sig, &expr, &neg_expr)
+                            else {
+                                ok = false;
+                                break;
+                            };
                             if sub.cubes.len() > 1 || !max_lits_ok(&sub) {
                                 ok = false;
                                 break;
@@ -1627,12 +1942,15 @@ pub fn flatten_critical_paths_for_speed(
                         .map(|c| !(c.used_vars_mask() & bit).is_empty())
                         .unwrap_or(false);
                     let sub_ce = if touches_ce {
-                        let s = substitute_var_in_sop(
+                        let Ok(s) = try_substitute_var_in_sop(
                             reg.ce.as_ref().unwrap(),
                             sig,
                             &expr,
                             &neg_expr,
-                        );
+                        ) else {
+                            ok = false;
+                            break;
+                        };
                         if s.cubes.len() > 1 || !max_lits_ok(&s) {
                             ok = false;
                             break;
@@ -1642,14 +1960,21 @@ pub fn flatten_critical_paths_for_speed(
                         reg.ce.clone()
                     };
                     if !(reg.data.used_vars_mask() & bit).is_empty() || touches_ce {
-                        let sub_d = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
+                        let Ok(sub_d) = try_substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr)
+                        else {
+                            ok = false;
+                            break;
+                        };
                         if (sub_d.used_vars_mask().count_ones() as usize) > MAX_SPEED_VARS
                             || !max_lits_ok(&sub_d)
                         {
                             ok = false;
                             break;
                         }
-                        let sc = reg_mc_cost_no_flb(reg, &sub_d, &sub_ce).1;
+                        let Ok((_, sc)) = reg_mc_cost_no_flb(reg, &sub_d, &sub_ce) else {
+                            ok = false;
+                            break;
+                        };
                         let mut cap = MAX_SPEED_SUM_CUBES;
                         for (oidx, o) in ir.outputs.iter().enumerate() {
                             if o.direct_reg == Some(reg_idx) {
@@ -1669,7 +1994,11 @@ pub fn flatten_critical_paths_for_speed(
                 for (oidx, out) in ir.outputs.iter().enumerate() {
                     if let Some(ref oe) = out.oe {
                         if !(oe.used_vars_mask() & bit).is_empty() {
-                            let sub = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                            let Ok(sub) = try_substitute_var_in_sop(oe, sig, &expr, &neg_expr)
+                            else {
+                                ok = false;
+                                break;
+                            };
                             if sub.cubes.len() > 1 || !max_lits_ok(&sub) {
                                 ok = false;
                                 break;
@@ -1677,7 +2006,11 @@ pub fn flatten_critical_paths_for_speed(
                         }
                     }
                     if out.direct_reg.is_none() && !(out.data.used_vars_mask() & bit).is_empty() {
-                        let sub = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                        let Ok(sub) = try_substitute_var_in_sop(&out.data, sig, &expr, &neg_expr)
+                        else {
+                            ok = false;
+                            break;
+                        };
                         let base_slots = if out.oe.is_some() { 4 } else { 5 };
                         let cap = locked_out_cube_caps
                             .get(&oidx)
@@ -1727,7 +2060,9 @@ pub fn flatten_critical_paths_for_speed(
             }
             cand_ir.nodes.remove(i);
 
-            let new_mcs = estimate_mcs(&cand_ir);
+            let Ok(new_mcs) = estimate_mcs(&cand_ir) else {
+                continue;
+            };
             if new_mcs > target_max_mcs {
                 continue;
             }

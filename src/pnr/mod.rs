@@ -32,6 +32,7 @@ pub struct FitResult {
     pub max_cascade_hops: usize,
     pub max_comb_levels: usize,
     pub has_comb_paths: bool,
+    pub uses_global_clock: bool,
     pub uses_array_clock: bool,
     pub any_slow_slew_output: bool,
     pub block_stats: Vec<BlockStat>,
@@ -77,6 +78,22 @@ pub fn compute_locked_output_cube_caps(
                     }
                 }
             }
+        } else if let Some(&mc_num) = ir.mc_constraints.get(&out.name).or_else(|| {
+            out.direct_reg
+                .and_then(|r| ir.mc_constraints.get(&ir.signals[ir.registers[r].signal].name))
+        }) {
+            if mc_num >= 1 && mc_num <= db.macrocells.len() {
+                let mc_idx = mc_num - 1;
+                if pkg_pins.contains_key(&db.macrocells[mc_idx].pad) {
+                    locked_out_mcs.insert(mc_idx);
+                    out_locked_mc[oidx] = Some(mc_idx);
+                }
+            }
+        }
+    }
+    for &mc_num in ir.mc_constraints.values() {
+        if mc_num >= 1 && mc_num <= db.macrocells.len() {
+            locked_out_mcs.insert(mc_num - 1);
         }
     }
     for (oidx, opt_mc) in out_locked_mc.into_iter().enumerate() {
@@ -146,7 +163,7 @@ fn legalize_locked_cascades(
         .get(package)
         .ok_or_else(|| format!("unsupported package '{package}'"))?;
 
-    // Find which macrocell indices are locked by outputs
+    // Find which macrocell indices are locked by outputs or buried MC constraints
     let mut locked_out_mcs: BTreeSet<usize> = BTreeSet::new();
     let mut out_locked_mc: Vec<Option<usize>> = vec![None; ir.outputs.len()];
     for (oidx, out) in ir.outputs.iter().enumerate() {
@@ -159,6 +176,22 @@ fn legalize_locked_cascades(
                     }
                 }
             }
+        } else if let Some(&mc_num) = ir.mc_constraints.get(&out.name).or_else(|| {
+            out.direct_reg
+                .and_then(|r| ir.mc_constraints.get(&ir.signals[ir.registers[r].signal].name))
+        }) {
+            if mc_num >= 1 && mc_num <= db.macrocells.len() {
+                let mc_idx = mc_num - 1;
+                if pkg_pins.contains_key(&db.macrocells[mc_idx].pad) {
+                    locked_out_mcs.insert(mc_idx);
+                    out_locked_mc[oidx] = Some(mc_idx);
+                }
+            }
+        }
+    }
+    for &mc_num in ir.mc_constraints.values() {
+        if mc_num >= 1 && mc_num <= db.macrocells.len() {
+            locked_out_mcs.insert(mc_num - 1);
         }
     }
 
@@ -168,10 +201,14 @@ fn legalize_locked_cascades(
         .iter()
         .filter(|r| {
             r.ap.is_none()
-                && crate::opt::synthesize_reg_cone(r.kind, r.signal, &r.data)
-                    .sum_cubes
-                    .len()
-                    <= 2
+                && crate::opt::try_synthesize_reg_cone(
+                    r.kind,
+                    r.signal,
+                    &r.data,
+                    r.init.or(options.power_up_reset),
+                )
+                .map(|c| c.sum_cubes.len() <= 2)
+                .unwrap_or(false)
         })
         .count();
 
@@ -196,7 +233,12 @@ fn legalize_locked_cascades(
 
         if let Some(reg_idx) = ir.outputs[oidx].direct_reg {
             let reg = &ir.registers[reg_idx];
-            let cone = crate::opt::synthesize_reg_cone(reg.kind, reg.signal, &reg.data);
+            let cone = crate::opt::try_synthesize_reg_cone(
+                reg.kind,
+                reg.signal,
+                &reg.data,
+                reg.init.or(options.power_up_reset),
+            )?;
             let mut local_cap = 5usize;
             if cone.xor_pt2_cube.is_some() {
                 local_cap = local_cap.saturating_sub(1);
@@ -225,16 +267,21 @@ fn legalize_locked_cascades(
                 local_cap,
                 pt1_donor_supply.min(6),
             );
-            if (min_d > max_donors || needed_b + 1 + min_d > 15) && reg.kind == StorageKind::Dff {
-                // Factor D into a movable buried CombNode (`D = helper_node`, 1 cube!)
+            if min_d > max_donors || needed_b + 1 + min_d > 15 {
+                // Factor D/T data cone into a movable buried CombNode (`data = helper_node`, 1 cube!)
                 let helper_name = format!("$cas_d_{oidx}_{}", ir.signals.len());
-                let sig_id = ir.intern_signal(&helper_name, SignalKind::CombNode)?;
+                let sig_id = ir.intern_unique_signal(
+                    &helper_name,
+                    SignalKind::CombNode,
+                    ir.signals.len() as u64,
+                )?;
                 let orig_data = ir.registers[reg_idx].data.clone();
                 ir.nodes.push(IrNode {
                     signal: sig_id,
                     expr: orig_data,
                 });
                 ir.registers[reg_idx].data = Sop::var(sig_id, true);
+                ir.registers[reg_idx].fast_input_pad = None;
             }
         } else {
             // Look through single-literal `IrNode` wrapper if `out.data` was split for output feedback sharing
@@ -298,7 +345,11 @@ fn legalize_locked_cascades(
                     } else {
                         let helper_name = format!("$cas_o_{oidx}_{c_idx}_{}", ir.signals.len());
                         c_idx += 1;
-                        let sig_id = ir.intern_signal(&helper_name, SignalKind::CombNode)?;
+                        let sig_id = ir.intern_unique_signal(
+                            &helper_name,
+                            SignalKind::CombNode,
+                            ir.signals.len() as u64,
+                        )?;
                         ir.nodes.push(IrNode {
                             signal: sig_id,
                             expr: Sop { cubes: spill_chunk },
@@ -310,10 +361,37 @@ fn legalize_locked_cascades(
                 let rebuilt = if cone.xor_invert_on {
                     Sop { cubes: cur_cubes }
                 } else {
-                    crate::opt::complement_sop(&Sop { cubes: cur_cubes })
+                    // For small active-low remainders, try exact complementation when it stays compact
+                    // (so `synthesize_comb_cone` recovers `xor_invert = "off"` directly on the output MC
+                    // without spending an extra `$cas_inv` macrocell); otherwise wrap in a helper node
+                    // to avoid De Morgan blowup.
+                    let work_sop = Sop { cubes: cur_cubes };
+                    let compact_comp = if work_sop.cubes.len() <= 10 {
+                        crate::opt::try_complement_sop(&work_sop)
+                            .ok()
+                            .map(|s| crate::opt::minimize_sop(&s))
+                            .filter(|s| s.cubes.len() <= 48)
+                    } else {
+                        None
+                    };
+                    if let Some(comp) = compact_comp {
+                        comp
+                    } else {
+                        let helper_name = format!("$cas_inv_{oidx}_{}", ir.signals.len());
+                        let h_sig = ir.intern_unique_signal(
+                            &helper_name,
+                            SignalKind::CombNode,
+                            ir.signals.len() as u64,
+                        )?;
+                        ir.nodes.push(IrNode {
+                            signal: h_sig,
+                            expr: work_sop,
+                        });
+                        Sop::var(h_sig, false)
+                    }
                 };
                 let final_sop = if let Some(xc) = cone.xor_pt2_cube {
-                    crate::opt::xor_sop(&rebuilt, &Sop { cubes: vec![xc] })
+                    crate::opt::try_xor_sop(&rebuilt, &Sop { cubes: vec![xc] })?
                 } else {
                     rebuilt
                 };
@@ -347,29 +425,20 @@ pub fn fit_design(
         })?
         .to_string();
 
-    legalize_locked_cascades(db, &package, ir, options)?;
-
-    // Identify inputs guaranteed to land on GCLK (`C1`, `C2`, `CLK3`) and GCLR (`R`) pads
-    let mut guaranteed_gclks: BTreeSet<usize> = BTreeSet::new();
-    let mut guaranteed_gclr: Option<usize> = None;
-    let clk3_pad_ref = db.specials.get("CLK3").map(|s| s.as_str());
-    for (in_name, sig_id) in &ir.inputs {
-        if options.preassign != PreassignMode::Ignore {
-            if let Some(&pin) = ir.pin_constraints.get(in_name) {
-                if let Some(pad) = db.pin_to_pad(&package, pin) {
-                    if pad == "C1" || pad == "C2" || Some(pad) == clk3_pad_ref {
-                        guaranteed_gclks.insert(*sig_id);
-                    }
-                    if pad == "R" && guaranteed_gclr.is_none() {
-                        guaranteed_gclr = Some(*sig_id);
-                    }
-                }
-            }
+    if options.open_drain_default {
+        for out in &mut ir.outputs {
+            out.open_drain = true;
+        }
+    }
+    if !options.fast_slew_default {
+        for out in &mut ir.outputs {
+            out.fast_slew = false;
         }
     }
 
+    legalize_locked_cascades(db, &package, ir, options)?;
+
     let n_mcs = db.macrocells.len();
-    let mut units = pack_design(ir, n_mcs, &guaranteed_gclks, guaranteed_gclr)?;
     let pkg_map = &db.packages[&package];
 
     // Identify bonded pads in this package
@@ -381,7 +450,8 @@ pub fn fit_design(
         .collect();
     let clk3_pad = db.specials.get("CLK3").cloned();
 
-    // 1. Resolve pad constraints for inputs & outputs
+    // 1. Pre-resolve pad constraints for outputs & inputs before packing so `pack_design`
+    //    knows the EXACT `(sig_id, inverted)` pairs that will land on `GCLK1..3` and `GCLR`!
     let mut pad_used_for_io: BTreeSet<String> = BTreeSet::new();
     if options.jtag_enabled {
         for k in ["TDI", "TMS", "TCK", "TDO"] {
@@ -391,47 +461,82 @@ pub fn fit_design(
         }
     }
 
-    let mut unit_locked_mc: Vec<Option<usize>> = vec![None; units.len()];
-    let mut undriven_bidir_pad: BTreeMap<usize, String> = BTreeMap::new();
+    let mut out_locked_mc_pre: Vec<Option<usize>> = vec![None; ir.outputs.len()];
+    let mut out_undriven_pad_pre: Vec<Option<String>> = vec![None; ir.outputs.len()];
     let mut input_pads: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed_mc_pre: BTreeMap<usize, String> = BTreeMap::new();
 
-    // Lock outputs first
-    for u in &units {
-        if let Some(oidx) = u.output_idx {
-            let out_name = &ir.outputs[oidx].name;
-            if options.preassign != PreassignMode::Ignore {
-                if let Some(&pin) = ir.pin_constraints.get(out_name) {
-                    let pad = db
-                        .pin_to_pad(&package, pin)
-                        .ok_or_else(|| format!("pin {pin} (for output '{out_name}') does not exist on {package}"))?;
-                    if options.jtag_enabled && db.is_jtag_pad(pad) {
-                        if options.preassign == PreassignMode::Keep {
-                            return Err(format!(
-                                "output '{out_name}' is constrained to JTAG pin {pin} ({pad}) while JTAG is enabled; pass `--jtag off` or `-strategy JTAG=off`"
-                            ));
-                        }
-                    } else if let Some(mc_idx) = db.pad_to_macrocell(pad) {
-                        if pad_used_for_io.contains(pad) {
-                            return Err(format!("multiple signals constrained to pin {pin} ({pad})"));
-                        }
-                        pad_used_for_io.insert(pad.to_string());
-                        if matches!(u.oe, OeSource::Disabled) && u.primary_reg_idx.is_none() {
-                            undriven_bidir_pad.insert(u.id, pad.to_string());
-                        } else {
-                            unit_locked_mc[u.id] = Some(mc_idx);
-                        }
-                    } else if options.preassign == PreassignMode::Keep {
+    for (oidx, out) in ir.outputs.iter().enumerate() {
+        let out_name = &out.name;
+        let is_undriven_inout = out.direct_reg.is_none()
+            && out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+        if options.preassign != PreassignMode::Ignore {
+            if let Some(&pin) = ir.pin_constraints.get(out_name) {
+                let pad = db.pin_to_pad(&package, pin).ok_or_else(|| {
+                    format!("pin {pin} (for output '{out_name}') does not exist on {package}")
+                })?;
+                if options.jtag_enabled && db.is_jtag_pad(pad) {
+                    if options.preassign == PreassignMode::Keep {
                         return Err(format!(
-                            "output '{out_name}' cannot be placed on dedicated input-only pin {pin} ({pad})"
+                            "output '{out_name}' is constrained to JTAG pin {pin} ({pad}) while JTAG is enabled; pass `--jtag off` or `-strategy JTAG=off`"
                         ));
                     }
+                } else if let Some(mc_idx) = db.pad_to_macrocell(pad) {
+                    if pad_used_for_io.contains(pad) {
+                        return Err(format!("multiple signals constrained to pin {pin} ({pad})"));
+                    }
+                    pad_used_for_io.insert(pad.to_string());
+                    if is_undriven_inout {
+                        out_undriven_pad_pre[oidx] = Some(pad.to_string());
+                    } else {
+                        out_locked_mc_pre[oidx] = Some(mc_idx);
+                        claimed_mc_pre.insert(mc_idx, out_name.clone());
+                    }
+                } else if options.preassign == PreassignMode::Keep {
+                    return Err(format!(
+                        "output '{out_name}' cannot be placed on dedicated input-only pin {pin} ({pad})"
+                    ));
                 }
-            }
-        }
-        if unit_locked_mc[u.id].is_none() {
-            if let Some(&mc_num) = ir.mc_constraints.get(&u.label) {
-                if mc_num >= 1 && mc_num <= n_mcs {
-                    unit_locked_mc[u.id] = Some(mc_num - 1);
+            } else if let Some(&mc_num) = ir.mc_constraints.get(out_name).or_else(|| {
+                out.direct_reg
+                    .and_then(|r| ir.mc_constraints.get(&ir.signals[ir.registers[r].signal].name))
+            }) {
+                if mc_num == 0 || mc_num > n_mcs {
+                    if options.preassign == PreassignMode::Keep {
+                        return Err(format!(
+                            "output '{out_name}' is constrained to invalid macrocell MC{mc_num} (device has 1..={n_mcs})"
+                        ));
+                    }
+                } else {
+                    let mc_idx = mc_num - 1;
+                    let pad = &db.macrocells[mc_idx].pad;
+                    if !bonded_pads.contains(pad) {
+                        if options.preassign == PreassignMode::Keep {
+                            return Err(format!(
+                                "output '{out_name}' is constrained to unbonded macrocell MC{mc_num} ({pad}) on {package}"
+                            ));
+                        }
+                    } else if options.jtag_enabled && db.is_jtag_pad(pad) {
+                        if options.preassign == PreassignMode::Keep {
+                            return Err(format!(
+                                "output '{out_name}' is constrained to JTAG macrocell MC{mc_num} ({pad}) while JTAG is enabled; pass `--jtag off`"
+                            ));
+                        }
+                    } else if pad_used_for_io.contains(pad) || claimed_mc_pre.contains_key(&mc_idx) {
+                        if options.preassign == PreassignMode::Keep {
+                            return Err(format!(
+                                "output '{out_name}' macrocell constraint MC{mc_num} ({pad}) conflicts with another constrained signal"
+                            ));
+                        }
+                    } else {
+                        pad_used_for_io.insert(pad.clone());
+                        if is_undriven_inout {
+                            out_undriven_pad_pre[oidx] = Some(pad.clone());
+                        } else {
+                            out_locked_mc_pre[oidx] = Some(mc_idx);
+                            claimed_mc_pre.insert(mc_idx, out_name.clone());
+                        }
+                    }
                 }
             }
         }
@@ -441,9 +546,9 @@ pub fn fit_design(
     for (in_name, _) in &ir.inputs {
         if options.preassign != PreassignMode::Ignore {
             if let Some(&pin) = ir.pin_constraints.get(in_name) {
-                let pad = db
-                    .pin_to_pad(&package, pin)
-                    .ok_or_else(|| format!("pin {pin} (for input '{in_name}') does not exist on {package}"))?;
+                let pad = db.pin_to_pad(&package, pin).ok_or_else(|| {
+                    format!("pin {pin} (for input '{in_name}') does not exist on {package}")
+                })?;
                 if options.jtag_enabled && db.is_jtag_pad(pad) {
                     if options.preassign == PreassignMode::Keep {
                         return Err(format!(
@@ -461,33 +566,58 @@ pub fn fit_design(
         }
     }
 
-    // 2. Assign unconstrained high-fanout clock / reset / OE inputs to dedicated pads (C1, C2, CLK3, R, E1) first!
-    let mut clock_usage: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut clear_usage: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut oe_usage: BTreeMap<usize, usize> = BTreeMap::new();
-    for u in &units {
-        if let Some(ClockSource::CandidateGlobal { sig_id, .. }) = u.clk {
-            *clock_usage.entry(sig_id).or_insert(0) += 1;
+    // 2. Assign unconstrained high-fanout clock / reset / OE inputs to dedicated pads (C1, C2, CLK3, R, E1)
+    let single_input_lit = |sop: &Sop| -> Option<(usize, bool)> {
+        if sop.cubes.len() != 1 || sop.cubes[0].literal_count() != 1 {
+            return None;
         }
-        if let Some(ref co) = u.copacked_reg {
-            if let ClockSource::CandidateGlobal { sig_id, .. } = co.clk {
-                *clock_usage.entry(sig_id).or_insert(0) += 1;
+        let c = sop.cubes[0];
+        let sig_id = c.used_vars_mask().first_var()?;
+        if ir.signals[sig_id].kind != SignalKind::InputPad {
+            return None;
+        }
+        let pol = !(c.pos & VarMask::bit(sig_id)).is_empty();
+        Some((sig_id, !pol)) // `(sig_id, inverted)`
+    };
+
+    let mut clock_pair_usage: BTreeMap<(usize, bool), (usize, usize)> = BTreeMap::new();
+    let mut clock_sig_usage: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut clear_pair_usage: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+    let mut clear_sig_usage: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut oe_sig_usage: BTreeMap<usize, usize> = BTreeMap::new();
+    for reg in &ir.registers {
+        if let Some((sig_id, inv)) = single_input_lit(&reg.clk) {
+            let entry = clock_pair_usage.entry((sig_id, inv)).or_insert((0, 0));
+            if reg.ce.is_some() {
+                entry.0 += 1;
+            }
+            entry.1 += 1;
+            *clock_sig_usage.entry(sig_id).or_insert(0) += 1;
+        }
+        if let Some(ref ar) = reg.ar {
+            if let Some((sig_id, inv)) = single_input_lit(ar) {
+                *clear_pair_usage.entry((sig_id, inv)).or_insert(0) += 1;
+                *clear_sig_usage.entry(sig_id).or_insert(0) += 1;
             }
         }
-        if let ClearSource::CandidateGlobal { sig_id, .. } = u.ar {
-            *clear_usage.entry(sig_id).or_insert(0) += 1;
-        }
-        if let OeSource::CandidateGlobal { sig_id, .. } = u.oe {
-            *oe_usage.entry(sig_id).or_insert(0) += 1;
+    }
+    for out in &ir.outputs {
+        if let Some(ref oe) = out.oe {
+            if let Some((sig_id, _)) = single_input_lit(oe) {
+                *oe_sig_usage.entry(sig_id).or_insert(0) += 1;
+            }
         }
     }
 
     // Prefer R for top clear input
-    let mut clr_candidates: Vec<(usize, usize)> = clear_usage.into_iter().collect();
-    clr_candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut clr_candidates: Vec<(usize, usize)> = clear_sig_usage.into_iter().collect();
+    clr_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (sig_id, _) in clr_candidates {
         let in_name = &ir.signals[sig_id].name;
-        if !input_pads.contains_key(in_name) && bonded_pads.contains("R") && !pad_used_for_io.contains("R") {
+        if !input_pads.contains_key(in_name)
+            && bonded_pads.contains("R")
+            && !pad_used_for_io.contains("R")
+        {
             pad_used_for_io.insert("R".to_string());
             input_pads.insert(in_name.clone(), "R".to_string());
             break;
@@ -506,9 +636,9 @@ pub fn fit_design(
             gclk_pads.push(c3.clone());
         }
     }
-    let mut clk_candidates: Vec<(usize, usize)> = clock_usage.into_iter().collect();
-    clk_candidates.sort_by(|a, b| b.1.cmp(&a.1));
-    for (sig_id, _) in clk_candidates {
+    let mut clk_sig_list: Vec<(usize, usize)> = clock_sig_usage.into_iter().collect();
+    clk_sig_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (sig_id, _) in clk_sig_list {
         let in_name = &ir.signals[sig_id].name;
         if input_pads.contains_key(in_name) {
             continue;
@@ -523,17 +653,102 @@ pub fn fit_design(
     }
 
     // Prefer E1 for top OE input
-    let mut oe_candidates: Vec<(usize, usize)> = oe_usage.into_iter().collect();
-    oe_candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut oe_candidates: Vec<(usize, usize)> = oe_sig_usage.into_iter().collect();
+    oe_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for (sig_id, _) in oe_candidates {
-        if ir.signals[sig_id].kind != SignalKind::InputPad {
-            continue;
-        }
         let in_name = &ir.signals[sig_id].name;
-        if !input_pads.contains_key(in_name) && bonded_pads.contains("E1") && !pad_used_for_io.contains("E1") {
+        if !input_pads.contains_key(in_name)
+            && bonded_pads.contains("E1")
+            && !pad_used_for_io.contains("E1")
+        {
             pad_used_for_io.insert("E1".to_string());
             input_pads.insert(in_name.clone(), "E1".to_string());
             break;
+        }
+    }
+
+    // Pre-compute EXACT GCLR (1 slot, polarity-specific) and GCLK1..3 (3 slots, polarity-specific)
+    let mut clr_pairs: Vec<((usize, bool), usize)> = clear_pair_usage.into_iter().collect();
+    clr_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let guaranteed_gclr: Option<(usize, bool)> = clr_pairs.into_iter().find_map(|((sig_id, inv), _)| {
+        let in_name = &ir.signals[sig_id].name;
+        if input_pads.get(in_name).map(|s| s.as_str()) == Some("R") {
+            Some((sig_id, inv))
+        } else {
+            None
+        }
+    });
+
+    let mut clk_pairs: Vec<((usize, bool), (usize, usize))> =
+        clock_pair_usage.into_iter().collect();
+    clk_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut pre_gclk_slots: [Option<(usize, bool)>; 3] = [None, None, None];
+    let mut guaranteed_gclks: BTreeSet<(usize, bool)> = BTreeSet::new();
+    for ((sig_id, inv), _) in &clk_pairs {
+        let in_name = &ir.signals[*sig_id].name;
+        let Some(pad) = input_pads.get(in_name) else {
+            continue;
+        };
+        let net_name = SignalSource::Pad(pad.clone()).to_db_net_name();
+        for slot in 0..3 {
+            if pre_gclk_slots[slot].is_none() {
+                if let Some(ref mux) = db.gclk[slot].mux {
+                    if mux.values.contains_key(&net_name) {
+                        pre_gclk_slots[slot] = Some((*sig_id, *inv));
+                        guaranteed_gclks.insert((*sig_id, *inv));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let clk_pair_priority: BTreeMap<(usize, bool), (usize, usize)> =
+        clk_pairs.into_iter().collect();
+
+    let mut units = pack_design(
+        ir,
+        n_mcs,
+        &guaranteed_gclks,
+        guaranteed_gclr,
+        options.power_up_reset,
+    )?;
+
+    let mut unit_locked_mc: Vec<Option<usize>> = vec![None; units.len()];
+    let mut undriven_bidir_pad: BTreeMap<usize, String> = BTreeMap::new();
+    for u in &units {
+        if let Some(oidx) = u.output_idx {
+            if let Some(ref p) = out_undriven_pad_pre[oidx] {
+                undriven_bidir_pad.insert(u.id, p.clone());
+            }
+            if let Some(mc_idx) = out_locked_mc_pre[oidx] {
+                unit_locked_mc[u.id] = Some(mc_idx);
+                continue;
+            }
+        }
+        if options.preassign != PreassignMode::Ignore && unit_locked_mc[u.id].is_none() {
+            if let Some(&mc_num) = ir.mc_constraints.get(&u.label) {
+                if mc_num == 0 || mc_num > n_mcs {
+                    if options.preassign == PreassignMode::Keep {
+                        return Err(format!(
+                            "unit '{}' is constrained to invalid macrocell MC{mc_num} (device has 1..={n_mcs})",
+                            u.label
+                        ));
+                    }
+                } else {
+                    let mc_idx = mc_num - 1;
+                    if let Some(prev_name) = claimed_mc_pre.get(&mc_idx) {
+                        if options.preassign == PreassignMode::Keep {
+                            return Err(format!(
+                                "macrocell MC{mc_num} is assigned to both '{prev_name}' and '{}'",
+                                u.label
+                            ));
+                        }
+                    } else {
+                        unit_locked_mc[u.id] = Some(mc_idx);
+                        claimed_mc_pre.insert(mc_idx, u.label.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -950,6 +1165,16 @@ pub fn fit_design(
                 blk_flb_sup[b_idx] += 1;
             }
             let mut m = u.uim_signal_mask();
+            let uses_fast_pad = u
+                .fast_input_pad
+                .as_ref()
+                .map(|in_name| in_pads.get(in_name) == Some(&db.macrocells[mc_idx].pad))
+                .unwrap_or(false)
+                && u.primary_reg_idx.is_some()
+                && u.copacked_reg.is_none();
+            if uses_fast_pad {
+                m &= !u.cone.used_vars_mask();
+            }
             while let Some(s) = m.pop_first() {
                 if let Some(ref src) = sig_srcs[s] {
                     if let SignalSource::MacrocellFb(prod_mc) = src {
@@ -1305,58 +1530,62 @@ pub fn fit_design(
     // 5. Final Global Net Promotion (GCLK1..3, GCLR, GOE1..6) based on actual placed sources
     let sig_sources = build_sig_sources(&units, &unit_mc, &input_pads, &undriven_bidir_pad);
 
-    // GCLR: available if source is `Pad("R")`
-    let mut gclr_active: Option<(usize, bool)> = None;
-    for u in &units {
-        if let ClearSource::CandidateGlobal { sig_id, inverted, .. } = u.ar {
-            if sig_sources[sig_id] == Some(SignalSource::Pad("R".to_string())) {
-                if gclr_active.is_none() {
+    // GCLR: available if source is `Pad("R")` (matching pre-packed guaranteed_gclr first)
+    let mut gclr_active: Option<(usize, bool)> = guaranteed_gclr.filter(|&(sig_id, _)| {
+        sig_sources[sig_id] == Some(SignalSource::Pad("R".to_string()))
+    });
+    if gclr_active.is_none() {
+        for u in &units {
+            if let ClearSource::CandidateGlobal { sig_id, inverted, .. } = u.ar {
+                if sig_sources[sig_id] == Some(SignalSource::Pad("R".to_string())) {
                     gclr_active = Some((sig_id, inverted));
+                    break;
                 }
             }
-        }
-        if let Some(ref co) = u.copacked_reg {
-            if let ClearSource::CandidateGlobal { sig_id, inverted, .. } = co.ar {
-                if sig_sources[sig_id] == Some(SignalSource::Pad("R".to_string())) {
-                    if gclr_active.is_none() {
+            if let Some(ref co) = u.copacked_reg {
+                if let ClearSource::CandidateGlobal { sig_id, inverted, .. } = co.ar {
+                    if sig_sources[sig_id] == Some(SignalSource::Pad("R".to_string())) {
                         gclr_active = Some((sig_id, inverted));
+                        break;
                     }
                 }
             }
         }
     }
 
-    // GCLK1..3: up to 3 `(SignalSource::Pad(p), inverted)` where `p_PAD` is in GCLK mux values
+    // GCLK1..3: up to 3 `(SignalSource::Pad(p), inverted)` where `p_PAD` is in GCLK mux values,
+    // assigned in exact `(ce_count, total_count)` priority order matching `guaranteed_gclks`.
     let mut gclk_assigned: [Option<(usize, SignalSource, bool)>; 3] = [None, None, None];
-    let mut try_assign_gclk = |sig_id: usize, inverted: bool| {
+    let mut gclk_order: Vec<(usize, bool)> = Vec::new();
+    for u in &units {
+        if let Some(ClockSource::CandidateGlobal { sig_id, inverted, .. }) = u.clk {
+            gclk_order.push((sig_id, inverted));
+        }
+        if let Some(ref co) = u.copacked_reg {
+            if let ClockSource::CandidateGlobal { sig_id, inverted, .. } = co.clk {
+                gclk_order.push((sig_id, inverted));
+            }
+        }
+    }
+    gclk_order.sort_by(|a, b| {
+        let pa = clk_pair_priority.get(a).copied().unwrap_or((0, 0));
+        let pb = clk_pair_priority.get(b).copied().unwrap_or((0, 0));
+        pb.cmp(&pa).then_with(|| a.cmp(b))
+    });
+    gclk_order.dedup();
+    for (sig_id, inverted) in gclk_order {
         let Some(ref src) = sig_sources[sig_id] else {
-            return;
+            continue;
         };
         let net_name = src.to_db_net_name();
-        if gclk_assigned
-            .iter()
-            .any(|slot| slot.as_ref().map(|(s, _, inv)| (*s, *inv)) == Some((sig_id, inverted)))
-        {
-            return;
-        }
         for i in 0..3 {
             if gclk_assigned[i].is_none() {
                 if let Some(ref mux) = db.gclk[i].mux {
                     if mux.values.contains_key(&net_name) {
                         gclk_assigned[i] = Some((sig_id, src.clone(), inverted));
-                        return;
+                        break;
                     }
                 }
-            }
-        }
-    };
-    for u in &units {
-        if let Some(ClockSource::CandidateGlobal { sig_id, inverted, .. }) = u.clk {
-            try_assign_gclk(sig_id, inverted);
-        }
-        if let Some(ref co) = u.copacked_reg {
-            if let ClockSource::CandidateGlobal { sig_id, inverted, .. } = co.clk {
-                try_assign_gclk(sig_id, inverted);
             }
         }
     }
@@ -1421,9 +1650,13 @@ pub fn fit_design(
         let b_idx = db.macrocells[mc_idx].block_idx;
         let req = &mut exact_block_reqs[b_idx];
 
-        let uses_fast_pad = u.fast_input_pad.as_ref().map(|in_name| {
-            input_pads.get(in_name) == Some(&db.macrocells[mc_idx].pad)
-        }).unwrap_or(false);
+        let uses_fast_pad = u
+            .fast_input_pad
+            .as_ref()
+            .map(|in_name| input_pads.get(in_name) == Some(&db.macrocells[mc_idx].pad))
+            .unwrap_or(false)
+            && u.primary_reg_idx.is_some()
+            && u.copacked_reg.is_none();
 
         if !uses_fast_pad {
             for &c in &u.cone.sum_cubes {
@@ -1559,6 +1792,16 @@ pub fn fit_design(
         &mut fuses,
         if options.security { "on" } else { "off" },
     )?;
+    if let Some(rh) = db.config.options.get("reset_hysteresis") {
+        rh.encode(
+            &mut fuses,
+            if options.power_reset_hysteresis {
+                "large"
+            } else {
+                "small"
+            },
+        )?;
+    }
     db.config.options["pd1_pin_func"].encode(&mut fuses, "user")?;
     db.config.options["pd2_pin_func"].encode(&mut fuses, "user")?;
 
@@ -1726,6 +1969,7 @@ pub fn fit_design(
     let mut used_product_terms = 0usize;
     let mut used_foldbacks = 0usize;
     let mut max_cascade_hops = 0usize;
+    let mut uses_global_clock = false;
     let mut uses_array_clock = false;
     let mut any_slow_slew_output = false;
     let mut output_pads: BTreeMap<String, String> = BTreeMap::new();
@@ -1844,6 +2088,7 @@ pub fn fit_design(
                 ..
             }) => {
                 if let Some(g_idx) = find_gclk(*sig_id, *inverted) {
+                    uses_global_clock = true;
                     set_mc_opt(&mut fuses, mc_idx, "gclk_mux", &format!("GCLK{}", g_idx + 1))?;
                     set_mc_opt(&mut fuses, mc_idx, "pt4_func", "ce")?;
                     let eff_ce = u
@@ -1858,9 +2103,11 @@ pub fn fit_design(
                     } else {
                         set_mc_opt(&mut fuses, mc_idx, "pt4_mux", "sum")?;
                     }
-                } else if u.copacked_reg.as_ref().and_then(|co| co.ce_cube).is_some() {
+                } else if u.ce_cube.is_some()
+                    || u.copacked_reg.as_ref().and_then(|co| co.ce_cube).is_some()
+                {
                     return Err(format!(
-                        "co-packed register on MC{} requires a GCLK network to use PT4 for CE",
+                        "register on MC{} requires a GCLK network to use PT4 for CE",
                         mc_idx + 1
                     ));
                 } else {
@@ -2077,10 +2324,15 @@ pub fn fit_design(
         // Remaining sum cubes spill into upstream cascade donor macrocells (`mc_idx - 1`, `mc_idx - 2`, ...)
         let mut remaining_cubes: Vec<EncCube> = sum_iter.collect();
         if !remaining_cubes.is_empty() {
-            let needed_donors = remaining_cubes.len().div_ceil(5);
-            max_cascade_hops = max_cascade_hops.max(needed_donors);
             let mut donor_idx = 0usize;
             while !remaining_cubes.is_empty() {
+                if donor_idx >= mc_idx || (mc_idx / 8) != ((mc_idx - 1 - donor_idx) / 8) {
+                    return Err(format!(
+                        "cascade spill on MC{} ('{}') crossed 8-MC half-block boundary (donor index {donor_idx})",
+                        mc_idx + 1,
+                        u.label
+                    ));
+                }
                 let donor_mc = mc_idx - 1 - donor_idx;
                 donor_idx += 1;
                 used_macrocells += 1;
@@ -2159,6 +2411,7 @@ pub fn fit_design(
                     }
                 }
             }
+            max_cascade_hops = max_cascade_hops.max(donor_idx);
         }
     }
 
@@ -2247,10 +2500,10 @@ pub fn fit_design(
     }
     let mut depth_memo = BTreeMap::new();
     let mut depth_visit = BTreeSet::new();
-    let merged_out_sigs: BTreeSet<usize> = units
+    let merged_out_indices: BTreeSet<usize> = units
         .iter()
-        .filter(|u| u.output_idx.is_some())
-        .filter_map(|u| u.fb_signal)
+        .filter(|u| u.primary_reg_idx.is_none() && u.copacked_reg.is_none() && u.fb_signal.is_some())
+        .filter_map(|u| u.output_idx)
         .collect();
     let mut max_comb_levels = 1usize;
     for reg in &ir.registers {
@@ -2270,21 +2523,20 @@ pub fn fit_design(
         }
         max_comb_levels = max_comb_levels.max(1 + max_in);
     }
-    for out in &ir.outputs {
+    for (out_idx, out) in ir.outputs.iter().enumerate() {
         if out.direct_reg.is_some() || out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false) {
             continue;
         }
-        if out.data.cubes.len() == 1
+        if merged_out_indices.contains(&out_idx)
+            && out.data.cubes.len() == 1
             && out.data.cubes[0].literal_count() == 1
             && out.data.cubes[0].neg.is_empty()
         {
             let s = out.data.cubes[0].pos.first_var().unwrap();
-            if merged_out_sigs.contains(&s) {
-                let d = eval_sig_depth(s, &node_by_sig, &ir.nodes, &mut depth_memo, &mut depth_visit)
-                    .max(1);
-                max_comb_levels = max_comb_levels.max(d);
-                continue;
-            }
+            let d = eval_sig_depth(s, &node_by_sig, &ir.nodes, &mut depth_memo, &mut depth_visit)
+                .max(1);
+            max_comb_levels = max_comb_levels.max(d);
+            continue;
         }
         let mut m = out.data.used_vars_mask();
         let mut max_in = 0usize;
@@ -2312,6 +2564,7 @@ pub fn fit_design(
         max_cascade_hops,
         max_comb_levels,
         has_comb_paths,
+        uses_global_clock,
         uses_array_clock,
         any_slow_slew_output,
         block_stats,
@@ -2319,7 +2572,7 @@ pub fn fit_design(
     };
 
     // Mandatory built-in round-trip fuse decoding & functional equivalence verification!
-    crate::verify::equiv::verify_fitted_bitstream(db, ir, &fit_res, &fit_res.fuses)?;
+    crate::verify::equiv::verify_fitted_bitstream(db, ir, &fit_res, &fit_res.fuses, options)?;
 
     Ok(fit_res)
 }

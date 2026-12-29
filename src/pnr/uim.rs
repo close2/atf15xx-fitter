@@ -1,7 +1,7 @@
 //! Bit-parallel 40-line Universal Interconnect Matrix (UIM) bipartite router
 //! with Hall-violator witness extraction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::chipdb::{BlockInfo, SignalSource};
 
@@ -18,13 +18,15 @@ pub fn route_block_uim(
     if required.is_empty() {
         return Ok(BTreeMap::new());
     }
-    if required.len() > 40 {
-        return Err(required.to_vec());
+    let mut dedup: BTreeSet<&SignalSource> = BTreeSet::new();
+    let unique: Vec<&SignalSource> = required.iter().filter(|s| dedup.insert(*s)).collect();
+    if unique.len() > 40 {
+        return Err(unique.into_iter().cloned().collect());
     }
 
     // Pair each source with its 40-bit UIM connectivity mask, sorting most-constrained first
-    let mut items: Vec<(SignalSource, u64)> = Vec::with_capacity(required.len());
-    for src in required {
+    let mut items: Vec<(SignalSource, u64)> = Vec::with_capacity(unique.len());
+    for src in unique {
         let mask = block.source_uim_mask.get(src).copied().unwrap_or(0);
         if mask == 0 {
             return Err(vec![src.clone()]);
@@ -87,6 +89,9 @@ fn try_augment(
     while aug_scan != 0 {
         let slot = aug_scan.trailing_zeros() as usize;
         aug_scan &= aug_scan - 1;
+        if (*visited & (1u64 << slot)) != 0 {
+            continue;
+        }
         *visited |= 1u64 << slot;
         if let Some(prev_owner) = slot_owner[slot] {
             if try_augment(prev_owner, masks, slot_owner, visited) {

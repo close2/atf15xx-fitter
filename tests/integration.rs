@@ -520,7 +520,7 @@ fn atf1508as_wide_64bit_counter_exceeds_single_block_uim() {
             ce: None,
             ar: Some(Sop::var(rst, true)),
             ap: None,
-            init: false,
+            init: None,
             fast_input_pad: None,
         });
         ir.outputs.push(IrOutput {
@@ -599,7 +599,7 @@ fn near_full_chip_scavenges_neighbor_foldbacks_to_fit() {
             ce: None,
             ar: Some(Sop::var(rst, true)),
             ap: None,
-            init: false,
+            init: None,
             fast_input_pad: None,
         });
     }
@@ -744,7 +744,7 @@ fn optimize_speed_flattens_critical_path_into_single_level_cascades() {
         ce: None,
         ar: None,
         ap: None,
-        init: false,
+        init: None,
         fast_input_pad: None,
     });
     ir.outputs.push(IrOutput {
@@ -830,5 +830,400 @@ fn optimize_speed_flattens_critical_path_into_single_level_cascades() {
         res_speed.timing.est_fmax_mhz,
         res_area.timing.est_fmax_mhz
     );
+}
+
+#[test]
+fn logic_doubling_preserves_ce_on_pterm_and_non_gclk_clocks() {
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    let mut ir = CpldIr::new("ld_ce_pterm");
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+    let a = mk_in("a");
+    let b = mk_in("b");
+    let d0 = mk_in("d0");
+    let d1 = mk_in("d1");
+    let ce0 = mk_in("ce0");
+    let ce1 = mk_in("ce1");
+    let clk_io = mk_in("clk_io");
+    // Pin-constrain clk_io to a normal I/O pin (not C1/C2) so it cannot use GCLK
+    ir.pin_constraints.insert("clk_io".to_string(), 4);
+
+    let q0 = ir.intern_signal("q0", SignalKind::Register).unwrap();
+    let q1 = ir.intern_signal("q1", SignalKind::Register).unwrap();
+    // Buried 1-cube D-FF with CE and product-term clock `a & b`
+    ir.registers.push(IrRegister {
+        signal: q0,
+        kind: StorageKind::Dff,
+        data: Sop::var(d0, true),
+        clk: Sop {
+            cubes: vec![Cube::tautology().with_lit(a, true).with_lit(b, true)],
+        },
+        ce: Some(Sop::var(ce0, true)),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    // Buried 1-cube D-FF with CE and non-GCLK single-input clock `clk_io`
+    ir.registers.push(IrRegister {
+        signal: q1,
+        kind: StorageKind::Dff,
+        data: Sop::var(d1, true),
+        clk: Sop::var(clk_io, true),
+        ce: Some(Sop::var(ce1, true)),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    // Combinational outputs eligible as Logic Doubling hosts
+    ir.outputs.push(IrOutput {
+        name: "y0".to_string(),
+        data: Sop::var(q0, true),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "y1".to_string(),
+        data: Sop::var(q1, true),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "host0".to_string(),
+        data: Sop {
+            cubes: vec![
+                Cube::tautology().with_lit(a, true),
+                Cube::tautology().with_lit(b, true),
+                Cube::tautology().with_lit(d0, true),
+            ],
+        },
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+
+    // Built-in round-trip verifier proves CE is never dropped on either register
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("Logic Doubling with PT/non-GCLK CE must preserve CE and verify");
+}
+
+#[test]
+fn mixed_polarity_gclr_and_mc1_five_cube_reg_legalizes_cleanly() {
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    let mut ir = CpldIr::new("mixed_gclr_mc1");
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+    let clk = mk_in("clk");
+    let rst = mk_in("rst");
+    let x0 = mk_in("x0");
+    let x1 = mk_in("x1");
+    let x2 = mk_in("x2");
+    let x3 = mk_in("x3");
+    let x4 = mk_in("x4");
+    ir.pin_constraints.insert("clk".to_string(), 43);
+    ir.pin_constraints.insert("rst".to_string(), 1); // R pad (GCLR)
+
+    let q_pos = ir.intern_signal("q_pos", SignalKind::Register).unwrap();
+    let q_neg = ir.intern_signal("q_neg", SignalKind::Register).unwrap();
+    let q_tff = ir.intern_signal("q_tff", SignalKind::Register).unwrap();
+
+    let five_cubes = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(x0, true).with_lit(x1, true),
+            Cube::tautology().with_lit(x1, false).with_lit(x2, true),
+            Cube::tautology().with_lit(x2, false).with_lit(x3, true),
+            Cube::tautology().with_lit(x3, false).with_lit(x4, true),
+            Cube::tautology().with_lit(x0, false).with_lit(x4, false),
+        ],
+    };
+    // q_neg uses ~rst on R (non-dominant polarity if q_pos takes GCLR), locked to MC1 (0 upstream donors)
+    ir.registers.push(IrRegister {
+        signal: q_pos,
+        kind: StorageKind::Dff,
+        data: Sop::var(x0, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: Some(Sop::var(rst, true)),
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.registers.push(IrRegister {
+        signal: q_neg,
+        kind: StorageKind::Dff,
+        data: five_cubes.clone(),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: Some(Sop::var(rst, false)),
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    // Also verify Tff locked-cascade legalization on MC2
+    ir.registers.push(IrRegister {
+        signal: q_tff,
+        kind: StorageKind::Tff,
+        data: five_cubes,
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: Some(Sop::var(rst, false)),
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q_pos".to_string(),
+        data: Sop::var(q_pos, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q_neg".to_string(),
+        data: Sop::var(q_neg, true),
+        direct_reg: Some(1),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q_tff".to_string(),
+        data: Sop::var(q_tff, true),
+        direct_reg: Some(2),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.mc_constraints.insert("q_neg".to_string(), 1);
+    ir.mc_constraints.insert("q_tff".to_string(), 17);
+
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("mixed-polarity GCLR and MC1/MC9 5-cube DFF/TFF must not underflow or fail");
+}
+
+#[test]
+fn explicit_init_power_on_state_and_yosys_multibit_init() {
+    use atf15xx_fitter::chipdb::ChipDb;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+    use atf15xx_fitter::verify::decode::decode_fuses;
+
+    // Multi-bit MSB-first `"init": "1010"` on bits [20, 21, 22, 23] =>
+    // b[0]=0, b[1]=1, b[2]=0, b[3]=1!
+    let json = r#"{
+      "modules": {
+        "init_demo": {
+          "attributes": { "top": "00000000000000000000000000000001" },
+          "ports": {
+            "clk": { "direction": "input", "bits": [2] },
+            "d":   { "direction": "input", "bits": [3, 4, 5, 6] },
+            "q":   { "direction": "output", "bits": [10, 11, 12, 13] }
+          },
+          "cells": {
+            "ff0": { "type": "$_DFF_P_", "connections": { "C": [2], "D": [3], "Q": [10] } },
+            "ff1": { "type": "$_DFF_P_", "connections": { "C": [2], "D": [4], "Q": [11] } },
+            "ff2": { "type": "$_DFF_P_", "connections": { "C": [2], "D": [5], "Q": [12] } },
+            "ff3": { "type": "$_DFF_P_", "connections": { "C": [2], "D": [6], "Q": [13] } }
+          },
+          "netnames": {
+            "clk": { "bits": [2] },
+            "d": { "bits": [3, 4, 5, 6] },
+            "q": { "bits": [10, 11, 12, 13], "attributes": { "init": "1010" } }
+          }
+        }
+      }
+    }"#;
+
+    let ir = parse_yosys_json(json, None).expect("parse init_demo JSON");
+    let expected = [Some(false), Some(true), Some(false), Some(true)];
+    for i in 0..4 {
+        let ridx = ir.outputs[i].direct_reg.unwrap();
+        assert_eq!(ir.registers[ridx].init, expected[i]);
+    }
+
+    let res = compile_design(
+        DeviceFamily::Atf1502As,
+        "PLCC44",
+        ir.clone(),
+        &FitterOptions::default(),
+    )
+    .expect("compile init_demo");
+    let db = ChipDb::get(DeviceFamily::Atf1502As).unwrap();
+    let decoded = decode_fuses(db, &res.fit.fuses).unwrap();
+    let por = decoded.power_on_state();
+    for i in 0..4 {
+        let ridx = ir.outputs[i].direct_reg.unwrap();
+        let mc_idx = res.fit.register_mcs[&ridx];
+        assert_eq!(Some(por.ff_q[mc_idx]), expected[i]);
+    }
+}
+
+#[test]
+fn open_drain_default_zero_ce_latch_and_pin_constraints() {
+    use atf15xx_fitter::frontend::constraints::apply_pin_constraints;
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    let mut ir = CpldIr::new("opts_test");
+    let clk = ir.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let d = ir.intern_signal("d", SignalKind::InputPad).unwrap();
+    ir.inputs.push(("clk".to_string(), clk));
+    ir.inputs.push(("d".to_string(), d));
+
+    let ql = ir.intern_signal("ql", SignalKind::Register).unwrap();
+    let qhold = ir.intern_signal("qhold", SignalKind::Register).unwrap();
+    ir.registers.push(IrRegister {
+        signal: ql,
+        kind: StorageKind::Latch,
+        data: Sop::var(d, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.registers.push(IrRegister {
+        signal: qhold,
+        kind: StorageKind::Dff,
+        data: Sop::var(d, true),
+        clk: Sop::var(clk, true),
+        ce: Some(Sop::zero()),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "ql".to_string(),
+        data: Sop::var(ql, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "qhold".to_string(),
+        data: Sop::var(qhold, true),
+        direct_reg: Some(1),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+
+    apply_pin_constraints(&mut ir, "clk = 43\nql = 4 MC=5\n").expect("valid MC=5");
+    assert_eq!(ir.mc_constraints.get("ql"), Some(&5));
+    assert!(apply_pin_constraints(&mut ir, "ql = 4 MC=999\n").is_err());
+
+    let mut opts = FitterOptions::default();
+    opts.open_drain_default = true;
+    opts.fast_slew_default = false;
+    opts.low_power = true;
+    opts.pin_keeper = true;
+    opts.security = true;
+    opts.power_reset_hysteresis = true;
+    opts.ues_ascii = Some([b'A', b'7']);
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &opts)
+        .expect("open_drain_default + zero CE + latch + global config fuses must pass verification");
+}
+
+#[test]
+fn adversarial_parsers_fail_safely_without_panic_oom_or_stack_overflow() {
+    use atf15xx_fitter::bitstream::jedec::JedecFile;
+    use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+
+    // 1. Malformed $sop with huge WIDTH/DEPTH and missing A connection
+    let bad_sop = r#"{
+      "modules": {
+        "m": {
+          "ports": { "y": { "direction": "output", "bits": [2] } },
+          "cells": {
+            "s": {
+              "type": "$sop",
+              "parameters": { "WIDTH": 999999, "DEPTH": 999999, "TABLE": "01" },
+              "connections": { "Y": [2] }
+            }
+          }
+        }
+      }
+    }"#;
+    assert!(parse_yosys_json(bad_sop, None).is_err());
+
+    // 2. Empty connections array must return Err instead of panicking
+    let empty_conn = r#"{
+      "modules": {
+        "m": {
+          "ports": { "y": { "direction": "output", "bits": [2] } },
+          "cells": { "f": { "type": "$_DFF_P_", "connections": { "Q": [] } } }
+        }
+      }
+    }"#;
+    assert!(parse_yosys_json(empty_conn, None).is_err());
+
+    // 3. 5,000-deep $_NOT_ chain must not stack-overflow
+    let mut cells = String::new();
+    for i in 0..5000 {
+        if i > 0 {
+            cells.push(',');
+        }
+        cells.push_str(&format!(
+            r#""n{i}":{{"type":"$_NOT_","connections":{{"A":[{}],"Y":[{}]}}}}"#,
+            i + 2,
+            i + 3
+        ));
+    }
+    let deep_json = format!(
+        r#"{{"modules":{{"deep":{{"ports":{{"a":{{"direction":"input","bits":[2]}},"y":{{"direction":"output","bits":[5002]}}}},"cells":{{{cells}}}}}}}}}"#
+    );
+    let deep_ir = parse_yosys_json(&deep_json, None).expect("5000-deep NOT chain should succeed");
+    assert_eq!(deep_ir.outputs.len(), 1);
+
+    // 4. JEDEC huge QF rejection + multi-byte UTF-8 after ETX + control-char sanitization
+    assert!(parse_jed("\x02t*\nQF999999999999*\n\x030000").is_err());
+    let utf8_jed = parse_jed("\x02t*\nQF8*\nF0*\nC0000*\n\x03ééé");
+    assert!(utf8_jed.is_ok());
+    let mut j = JedecFile::new("bad\x03\x02*\x00name", vec![0; 8]);
+    j.notes.push("note\x03*end".to_string());
+    let rendered = j.to_jed_string();
+    let reparsed = parse_jed(&rendered).expect("sanitized JEDEC must round-trip cleanly");
+    assert!(!reparsed.design_spec.contains('\x03'));
+    assert!(!reparsed.design_spec.contains('\x02'));
+    assert!(!reparsed.design_spec.contains('\x00'));
+
+    // 5. PLA bounds, non-ASCII safety, and 25-cube active-low De Morgan blowup guard
+    assert!(parse_pla_tt2(".i 99999999999999999999\n.o 1\n.e\n", "ovf").is_err());
+    assert!(parse_pla_tt2(".i 2\n.o 1\näää\n.e\n", "utf8").is_err());
+    let mut big_pla = String::from(".i 50\n.o 1\n.phase 0\n");
+    for g in 0..25 {
+        let mut pat = vec!['-'; 50];
+        pat[2 * g] = '1';
+        pat[2 * g + 1] = '1';
+        big_pla.push_str(&pat.iter().collect::<String>());
+        big_pla.push_str(" 1\n");
+    }
+    big_pla.push_str(".e\n");
+    assert!(parse_pla_tt2(&big_pla, "demorgan_bomb").is_err());
 }
 
