@@ -32,6 +32,7 @@ impl XorShift64 {
 fn eval_ir(
     ir: &CpldIr,
     mut sig_bits: VarMask,
+    open_drain_default: bool,
 ) -> Result<(VarMask, Vec<Option<bool>>, Vec<(bool, bool, bool, bool, bool)>), String> {
     let base_inputs = sig_bits;
     // Relax intermediate CombNodes, transparent latches, and bidirectional pad readbacks to fixed point
@@ -66,13 +67,14 @@ fn eval_ir(
             if let Some(fb_sig) = out.bidir_feedback_sig {
                 let oe_on = out.oe.as_ref().map(|s| s.eval(sig_bits)).unwrap_or(true);
                 let data_v = out.data.eval(sig_bits);
-                let actively_driving = if out.open_drain {
+                let eff_od = out.open_drain || open_drain_default;
+                let actively_driving = if eff_od {
                     oe_on && !data_v
                 } else {
                     oe_on
                 };
                 if actively_driving {
-                    let driven_v = if out.open_drain { false } else { data_v };
+                    let driven_v = if eff_od { false } else { data_v };
                     sig_bits.set(fb_sig, driven_v);
                 } else {
                     sig_bits.set(fb_sig, base_inputs.contains(fb_sig));
@@ -92,7 +94,7 @@ fn eval_ir(
     for out in &ir.outputs {
         let oe_on = out.oe.as_ref().map(|s| s.eval(sig_bits)).unwrap_or(true);
         let data_v = out.data.eval(sig_bits);
-        let driven = if out.open_drain {
+        let driven = if out.open_drain || open_drain_default {
             if oe_on && !data_v { Some(false) } else { None }
         } else if oe_on {
             Some(data_v)
@@ -214,7 +216,12 @@ pub fn verify_fitted_bitstream(
                 dmc.opts["output_driver"]
             ));
         }
-        let exp_slew = if out.fast_slew && options.fast_slew_default {
+        let exp_slew = if ir
+            .fast_slew_overrides
+            .get(&out.name)
+            .copied()
+            .unwrap_or(out.fast_slew && options.fast_slew_default)
+        {
             "fast"
         } else {
             "slow"
@@ -430,7 +437,7 @@ pub fn verify_fitted_bitstream(
             }
         }
 
-        let (_settled_ir, ir_outs, ir_regs) = eval_ir(ir, sig_bits)?;
+        let (_settled_ir, ir_outs, ir_regs) = eval_ir(ir, sig_bits, options.open_drain_default)?;
         let chip_eval = decoded.eval_combinational(db, &ext_pads, &sim_state)?;
 
         for (out_idx, out) in ir.outputs.iter().enumerate() {

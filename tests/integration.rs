@@ -1227,3 +1227,158 @@ fn adversarial_parsers_fail_safely_without_panic_oom_or_stack_overflow() {
     assert!(parse_pla_tt2(&big_pla, "demorgan_bomb").is_err());
 }
 
+#[test]
+fn locked_mc1_pt2_xor_overflow_buried_mc_lock_and_standalone_mc_constraints() {
+    use atf15xx_fitter::frontend::constraints::apply_pin_constraints;
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+    use atf15xx_fitter::opt::{and_sop, or_sop, xor_sop};
+
+    // 1. PT2-XOR output `y = p ^ (a0&b0 | a1&b1 | a2&b2 | a3&b3 | a4&b4 | a5&b5)` locked to MC1
+    //    (0 upstream cascade donors): must NOT silently invert under `legalize_locked_cascades`.
+    let mut ir = CpldIr::new("mc1_pt2_xor_check");
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+    let p = mk_in("p");
+    let clk = mk_in("clk");
+    let mut inner = Sop::zero();
+    for k in 0..6 {
+        let ak = mk_in(&format!("a{k}"));
+        let bk = mk_in(&format!("b{k}"));
+        inner = or_sop(&inner, &and_sop(&Sop::var(ak, true), &Sop::var(bk, true)));
+    }
+    let y_expr = xor_sop(&Sop::var(p, true), &inner);
+    ir.outputs.push(IrOutput {
+        name: "y_xor".to_string(),
+        data: y_expr,
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    // Eligible Logic Doubling host output + buried 1-PT D-FF explicitly locked to MC18
+    ir.outputs.push(IrOutput {
+        name: "ld_host".to_string(),
+        data: or_sop(&Sop::var(p, true), &Sop::var(clk, true)),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    let q_bur = ir.intern_signal("q_bur", SignalKind::Register).unwrap();
+    ir.registers.push(IrRegister {
+        signal: q_bur,
+        kind: StorageKind::Dff,
+        data: Sop::var(p, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q_obs".to_string(),
+        data: Sop::var(q_bur, true),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+
+    // Standalone MC= and MC <n> syntax + range checks
+    apply_pin_constraints(&mut ir, "clk = 43\ny_xor MC=1\nq_bur = MC 18\n")
+        .expect("standalone MC=1 and MC 18 should parse");
+    assert_eq!(ir.mc_constraints.get("y_xor"), Some(&1));
+    assert_eq!(ir.mc_constraints.get("q_bur"), Some(&18));
+    assert!(apply_pin_constraints(&mut ir, "bad = MC0\n").is_err());
+    assert!(apply_pin_constraints(&mut ir, "bad = MC999\n").is_err());
+    assert!(apply_pin_constraints(&mut ir, "bad = ééé\n").is_err());
+
+    let res = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("locked MC1 PT2-XOR + buried MC18 lock must compile and verify against orig_ir");
+    assert_eq!(
+        res.fit.register_mcs.get(&0),
+        Some(&17),
+        "buried register q_bur locked to MC18 must remain at MC18 (0-based 17), not be co-packed"
+    );
+}
+
+#[test]
+fn fast_slew_override_beats_slow_default_and_mc1_non_gclk_ce_folds_cleanly() {
+    use atf15xx_fitter::chipdb::ChipDb;
+    use atf15xx_fitter::frontend::constraints::apply_pin_constraints;
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+    use atf15xx_fitter::verify::decode::decode_fuses;
+
+    let mut ir = CpldIr::new("slew_and_mc1_ce");
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+    let clk_io = mk_in("clk_io");
+    let ce = mk_in("ce");
+    let x0 = mk_in("x0");
+    let x1 = mk_in("x1");
+    let x2 = mk_in("x2");
+    let x3 = mk_in("x3");
+    let x4 = mk_in("x4");
+    let q = ir.intern_signal("q", SignalKind::Register).unwrap();
+    let d_five = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(x0, true).with_lit(x1, true),
+            Cube::tautology().with_lit(x1, false).with_lit(x2, true),
+            Cube::tautology().with_lit(x2, false).with_lit(x3, true),
+            Cube::tautology().with_lit(x3, false).with_lit(x4, true),
+            Cube::tautology().with_lit(x0, false).with_lit(x4, false),
+        ],
+    };
+    ir.registers.push(IrRegister {
+        signal: q,
+        kind: StorageKind::Dff,
+        data: d_five,
+        clk: Sop::var(clk_io, true),
+        ce: Some(Sop::var(ce, true)),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q".to_string(),
+        data: Sop::var(q, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "y_slow".to_string(),
+        data: Sop::var(x0, true),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    apply_pin_constraints(&mut ir, "clk_io = 5\nq MC=1 FAST\ny_slow = 6\n").unwrap();
+
+    let mut opts = FitterOptions::default();
+    opts.fast_slew_default = false;
+    let res = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &opts)
+        .expect("MC1 non-GCLK CE fold + explicit FAST override under slow default must succeed");
+    let db = ChipDb::get(DeviceFamily::Atf1502As).unwrap();
+    let decoded = decode_fuses(db, &res.fit.fuses).unwrap();
+    let q_mc = db.pad_to_macrocell(&res.fit.output_pads["q"]).unwrap();
+    let y_mc = db.pad_to_macrocell(&res.fit.output_pads["y_slow"]).unwrap();
+    assert_eq!(decoded.macrocells[q_mc].opts["slew_rate"], "fast");
+    assert_eq!(decoded.macrocells[y_mc].opts["slew_rate"], "slow");
+}
+

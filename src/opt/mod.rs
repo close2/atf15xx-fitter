@@ -814,6 +814,33 @@ pub fn optimize_ir_with_init(
                         break;
                     }
                 }
+                if cse_ok {
+                    for reg in &ir.registers {
+                        if (!(reg.data.used_vars_mask() & bit).is_empty()
+                            && try_substitute_var_in_sop(&reg.data, sig, &rep_pos, &rep_neg).is_err())
+                            || (!(reg.clk.used_vars_mask() & bit).is_empty()
+                                && try_substitute_var_in_sop(&reg.clk, sig, &rep_pos, &rep_neg).is_err())
+                            || reg.ce.as_ref().map(|s| !(s.used_vars_mask() & bit).is_empty() && try_substitute_var_in_sop(s, sig, &rep_pos, &rep_neg).is_err()).unwrap_or(false)
+                            || reg.ar.as_ref().map(|s| !(s.used_vars_mask() & bit).is_empty() && try_substitute_var_in_sop(s, sig, &rep_pos, &rep_neg).is_err()).unwrap_or(false)
+                            || reg.ap.as_ref().map(|s| !(s.used_vars_mask() & bit).is_empty() && try_substitute_var_in_sop(s, sig, &rep_pos, &rep_neg).is_err()).unwrap_or(false)
+                        {
+                            cse_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if cse_ok {
+                    for out in &ir.outputs {
+                        if (out.direct_reg.is_none()
+                            && !(out.data.used_vars_mask() & bit).is_empty()
+                            && try_substitute_var_in_sop(&out.data, sig, &rep_pos, &rep_neg).is_err())
+                            || out.oe.as_ref().map(|s| !(s.used_vars_mask() & bit).is_empty() && try_substitute_var_in_sop(s, sig, &rep_pos, &rep_neg).is_err()).unwrap_or(false)
+                        {
+                            cse_ok = false;
+                            break;
+                        }
+                    }
+                }
                 if !cse_ok {
                     canonical_nodes.insert(cubes, (sig, true));
                     idx_cse += 1;
@@ -1374,15 +1401,53 @@ pub fn optimize_ir_with_init(
         };
 
     let split_oversized_sop =
-        |sop: &mut Sop, alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
+        |sop: &mut Sop,
+         req_xor_invert_on: Option<bool>,
+         alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
          -> Result<(), String> {
-            if sop.cubes.len() <= MAX_SOP_CUBES {
+            let neg_opt = if req_xor_invert_on == Some(true) && sop.cubes.len() <= MAX_SOP_CUBES {
                 return Ok(());
-            }
-            let neg_opt = try_complement_sop(sop).ok().map(|s| minimize_sop(&s));
-            if let Some(ref neg) = neg_opt {
-                if neg.cubes.len() <= MAX_SOP_CUBES {
+            } else if req_xor_invert_on.is_none() && sop.cubes.len() <= MAX_SOP_CUBES {
+                return Ok(());
+            } else {
+                try_complement_sop(sop).ok().map(|s| minimize_sop(&s))
+            };
+
+            match req_xor_invert_on {
+                Some(true) => {
+                    // Positive polarity required (`xor_invert = "on"`, power-up 0):
+                    // `invert_back` still produces 1 positive cube (`~h_id`) via `$wide_inv`!
+                }
+                Some(false) => {
+                    // Negative polarity required (`xor_invert = "off"`, power-up 1):
+                    // if `!sop` is already <= MAX_SOP_CUBES, nothing to split; otherwise wrap
+                    // `sop` (after splitting `sop` if needed) in `$wide_inv` so `!sop = ~h_id` is 1 cube.
+                    if let Some(ref neg) = neg_opt {
+                        if neg.cubes.len() <= MAX_SOP_CUBES {
+                            return Ok(());
+                        }
+                    }
+                    let mut work = sop.clone();
+                    while work.cubes.len() > MAX_SOP_CUBES {
+                        let split_at = 20.min(work.cubes.len() - 1);
+                        let group_cubes = work.cubes[..split_at].to_vec();
+                        let mut rem_cubes = work.cubes[split_at..].to_vec();
+                        let group_sop = minimize_sop(&Sop { cubes: group_cubes });
+                        let h_sop = alloc(&group_sop, "wide_cas")?;
+                        rem_cubes.push(h_sop.cubes[0]);
+                        work = minimize_sop(&Sop { cubes: rem_cubes });
+                    }
+                    let h_sop = alloc(&work, "wide_inv")?;
+                    let h_id = h_sop.cubes[0].pos.first_var().unwrap();
+                    *sop = Sop::var(h_id, true);
                     return Ok(());
+                }
+                None => {
+                    if let Some(ref neg) = neg_opt {
+                        if neg.cubes.len() <= MAX_SOP_CUBES {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let (invert_back, mut work) = match neg_opt {
@@ -1422,7 +1487,7 @@ pub fn optimize_ir_with_init(
         };
         factor_wide_cubes(&mut expr, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         partition_wide_sop(&mut expr, &mut alloc)?;
-        split_oversized_sop(&mut expr, &mut alloc)?;
+        split_oversized_sop(&mut expr, None, &mut alloc)?;
         ir.nodes[idx].expr = expr;
     }
 
@@ -1458,7 +1523,8 @@ pub fn optimize_ir_with_init(
         };
         factor_wide_cubes(&mut reg.data, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         partition_wide_sop(&mut reg.data, &mut alloc)?;
-        split_oversized_sop(&mut reg.data, &mut alloc)?;
+        let req_xor_inv = reg.init.or(power_up_reset).map(|init_val| !init_val);
+        split_oversized_sop(&mut reg.data, req_xor_inv, &mut alloc)?;
         factor_wide_cubes(&mut reg.clk, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         if let Some(ref mut ce) = reg.ce {
             factor_wide_cubes(ce, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
@@ -1484,7 +1550,7 @@ pub fn optimize_ir_with_init(
         if out.direct_reg.is_none() {
             factor_wide_cubes(&mut out.data, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
             partition_wide_sop(&mut out.data, &mut alloc)?;
-            split_oversized_sop(&mut out.data, &mut alloc)?;
+            split_oversized_sop(&mut out.data, None, &mut alloc)?;
         }
         if let Some(ref mut oe) = out.oe {
             factor_wide_cubes(oe, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
@@ -2042,12 +2108,22 @@ pub fn flatten_critical_paths_for_speed_with_init(
                 reg.clk = substitute_var_in_sop(&reg.clk, sig, &expr, &neg_expr);
                 if let Some(ref mut ce) = reg.ce {
                     *ce = substitute_var_in_sop(ce, sig, &expr, &neg_expr);
+                    if ce.is_one() {
+                        reg.ce = None;
+                    }
                 }
+                fold_zero_ce(reg);
                 if let Some(ref mut ar) = reg.ar {
                     *ar = substitute_var_in_sop(ar, sig, &expr, &neg_expr);
+                    if ar.is_zero() {
+                        reg.ar = None;
+                    }
                 }
                 if let Some(ref mut ap) = reg.ap {
                     *ap = substitute_var_in_sop(ap, sig, &expr, &neg_expr);
+                    if ap.is_zero() {
+                        reg.ap = None;
+                    }
                 }
             }
             for out in &mut cand_ir.outputs {
@@ -2056,6 +2132,9 @@ pub fn flatten_critical_paths_for_speed_with_init(
                 }
                 if let Some(ref mut oe) = out.oe {
                     *oe = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                    if oe.is_one() {
+                        out.oe = None;
+                    }
                 }
             }
             cand_ir.nodes.remove(i);

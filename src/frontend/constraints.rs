@@ -29,7 +29,7 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
             return Err(format!("line {}: invalid pin constraint '{raw_line}'", lineno + 1));
         }
 
-        let (sig_name, pin_token, attr_start) = if tokens[0].eq_ignore_ascii_case("PIN") {
+        let (sig_name, pin_token, mut attr_start) = if tokens[0].eq_ignore_ascii_case("PIN") {
             if tokens.len() < 3 {
                 return Err(format!("line {}: expected 'PIN <num> <signal>'", lineno + 1));
             }
@@ -46,13 +46,37 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
             .unwrap_or(pin_token);
         if let Ok(pin_num) = pin_num_str.parse::<u16>() {
             ir.pin_constraints.insert(sig_name.to_string(), pin_num);
-        } else if let Some(mc_str) = pin_token
-            .strip_prefix("MC")
-            .or_else(|| pin_token.strip_prefix("mc"))
+        } else if pin_token.eq_ignore_ascii_case("MC") {
+            let Some(&num_tok) = tokens.get(attr_start) else {
+                return Err(format!("line {}: missing macrocell number after MC", lineno + 1));
+            };
+            let mc_num: usize = num_tok.parse().map_err(|_| {
+                format!("line {}: invalid macrocell number '{num_tok}'", lineno + 1)
+            })?;
+            if mc_num == 0 || mc_num > 256 {
+                return Err(format!(
+                    "line {}: macrocell number {mc_num} out of range (1..=256)",
+                    lineno + 1
+                ));
+            }
+            ir.mc_constraints.insert(sig_name.to_string(), mc_num);
+            attr_start += 1;
+        } else if pin_token.len() > 2
+            && pin_token
+                .get(..2)
+                .map(|p| p.eq_ignore_ascii_case("MC"))
+                .unwrap_or(false)
         {
+            let mc_str = &pin_token[2..];
             let mc_num: usize = mc_str.parse().map_err(|_| {
                 format!("line {}: invalid macrocell number '{pin_token}'", lineno + 1)
             })?;
+            if mc_num == 0 || mc_num > 256 {
+                return Err(format!(
+                    "line {}: macrocell number {mc_num} out of range (1..=256)",
+                    lineno + 1
+                ));
+            }
             ir.mc_constraints.insert(sig_name.to_string(), mc_num);
         } else {
             return Err(format!(
@@ -71,12 +95,14 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
                     }
                 }
             } else if attr.eq_ignore_ascii_case("SLOW") {
+                ir.fast_slew_overrides.insert(sig_name.to_string(), false);
                 for out in &mut ir.outputs {
                     if out.name == sig_name {
                         out.fast_slew = false;
                     }
                 }
             } else if attr.eq_ignore_ascii_case("FAST") {
+                ir.fast_slew_overrides.insert(sig_name.to_string(), true);
                 for out in &mut ir.outputs {
                     if out.name == sig_name {
                         out.fast_slew = true;
@@ -97,11 +123,13 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
                 }
                 ir.mc_constraints.insert(sig_name.to_string(), mc_num);
                 aidx += 1;
-            } else if let Some(mc_s) = attr
-                .strip_prefix("MC")
-                .or_else(|| attr.strip_prefix("mc"))
+            } else if attr.len() > 2
+                && attr
+                    .get(..2)
+                    .map(|p| p.eq_ignore_ascii_case("MC"))
+                    .unwrap_or(false)
             {
-                let mc_s = mc_s.strip_prefix('=').unwrap_or(mc_s);
+                let mc_s = &attr[2..];
                 let mc_num: usize = mc_s.parse().map_err(|_| {
                     format!("line {}: invalid macrocell attribute '{attr}'", lineno + 1)
                 })?;

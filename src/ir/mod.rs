@@ -438,6 +438,8 @@ pub struct CpldIr {
     pub pin_constraints: BTreeMap<String, u16>,
     /// Optional macrocell placement hints/locks: `signal_or_port_name -> 1-based MC number`.
     pub mc_constraints: BTreeMap<String, usize>,
+    /// Explicit per-pin slew-rate overrides from `.pin` (`true` = `FAST`, `false` = `SLOW`).
+    pub fast_slew_overrides: BTreeMap<String, bool>,
 }
 
 impl CpldIr {

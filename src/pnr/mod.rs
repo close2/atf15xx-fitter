@@ -233,17 +233,71 @@ fn legalize_locked_cascades(
 
         if let Some(reg_idx) = ir.outputs[oidx].direct_reg {
             let reg = &ir.registers[reg_idx];
+            let clk_can_use_gclk =
+                if reg.clk.cubes.len() == 1 && reg.clk.cubes[0].literal_count() == 1 {
+                    if let Some(sig_id) = reg.clk.cubes[0].used_vars_mask().first_var() {
+                        if ir.signals[sig_id].kind == SignalKind::InputPad {
+                            let clk3 = db.specials.get("CLK3").map(|s| s.as_str());
+                            match ir
+                                .pin_constraints
+                                .get(&ir.signals[sig_id].name)
+                                .and_then(|&p| db.pin_to_pad(package, p))
+                            {
+                                Some(pad) => pad == "C1" || pad == "C2" || Some(pad) == clk3,
+                                None => true,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            let folded_ce_data = if !clk_can_use_gclk {
+                if let Some(ref ce_s) = reg.ce {
+                    if ce_s.is_zero() {
+                        Some(match reg.kind {
+                            StorageKind::Tff => Sop::zero(),
+                            StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                        })
+                    } else if ce_s.is_one() {
+                        None
+                    } else {
+                        let q = Sop::var(reg.signal, true);
+                        let folded = match reg.kind {
+                            StorageKind::Tff => crate::opt::try_and_sop(ce_s, &reg.data).ok(),
+                            StorageKind::Dff | StorageKind::Latch => {
+                                crate::opt::try_complement_sop(ce_s).ok().and_then(|nce| {
+                                    let t1 = crate::opt::try_and_sop(ce_s, &reg.data).ok()?;
+                                    let t2 = crate::opt::try_and_sop(&nce, &q).ok()?;
+                                    Some(crate::opt::minimize_sop(&crate::opt::or_sop(&t1, &t2)))
+                                })
+                            }
+                        };
+                        folded
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let eff_data = folded_ce_data.as_ref().unwrap_or(&reg.data);
             let cone = crate::opt::try_synthesize_reg_cone(
                 reg.kind,
                 reg.signal,
-                &reg.data,
+                eff_data,
                 reg.init.or(options.power_up_reset),
             )?;
             let mut local_cap = 5usize;
             if cone.xor_pt2_cube.is_some() {
                 local_cap = local_cap.saturating_sub(1);
             }
-            if reg.ce.is_some() || reg.clk.cubes.first().map(|c| c.literal_count() > 1).unwrap_or(false) {
+            if (reg.ce.is_some() && folded_ce_data.is_none())
+                || reg.clk.cubes.first().map(|c| c.literal_count() > 1).unwrap_or(false)
+            {
                 local_cap = local_cap.saturating_sub(1);
             }
             if reg.ap.is_some() || ir.outputs[oidx].oe.is_some() {
@@ -275,12 +329,16 @@ fn legalize_locked_cascades(
                     SignalKind::CombNode,
                     ir.signals.len() as u64,
                 )?;
-                let orig_data = ir.registers[reg_idx].data.clone();
+                let had_folded_ce = folded_ce_data.is_some();
+                let node_expr = folded_ce_data.unwrap_or_else(|| ir.registers[reg_idx].data.clone());
                 ir.nodes.push(IrNode {
                     signal: sig_id,
-                    expr: orig_data,
+                    expr: node_expr,
                 });
                 ir.registers[reg_idx].data = Sop::var(sig_id, true);
+                if had_folded_ce {
+                    ir.registers[reg_idx].ce = None;
+                }
                 ir.registers[reg_idx].fast_input_pad = None;
             }
         } else {
@@ -358,7 +416,8 @@ fn legalize_locked_cascades(
                     };
                     cur_cubes.push(Cube::tautology().with_lit(helper_sig, true));
                 }
-                let rebuilt = if cone.xor_invert_on {
+                let rebuilt = if cone.xor_invert_on || cone.xor_pt2_cube.is_some() {
+                    // Active-high sum OR hardware PT2-XOR (`sum_cubes = target ^ xc` is positive polarity)
                     Sop { cubes: cur_cubes }
                 } else {
                     // For small active-low remainders, try exact complementation when it stays compact
@@ -430,11 +489,16 @@ pub fn fit_design(
             out.open_drain = true;
         }
     }
-    if !options.fast_slew_default {
-        for out in &mut ir.outputs {
-            out.fast_slew = false;
-        }
+    for out in &mut ir.outputs {
+        out.fast_slew = ir
+            .fast_slew_overrides
+            .get(&out.name)
+            .copied()
+            .unwrap_or(out.fast_slew && options.fast_slew_default);
     }
+
+    // Snapshot pre-legalization IR so round-trip verification catches any bug in `legalize_locked_cascades`.
+    let orig_ir = ir.clone();
 
     legalize_locked_cascades(db, &package, ir, options)?;
 
@@ -711,6 +775,7 @@ pub fn fit_design(
         &guaranteed_gclks,
         guaranteed_gclr,
         options.power_up_reset,
+        options.preassign != PreassignMode::Ignore,
     )?;
 
     let mut unit_locked_mc: Vec<Option<usize>> = vec![None; units.len()];
@@ -719,6 +784,9 @@ pub fn fit_design(
         if let Some(oidx) = u.output_idx {
             if let Some(ref p) = out_undriven_pad_pre[oidx] {
                 undriven_bidir_pad.insert(u.id, p.clone());
+            }
+            if !u.is_placed_on_mc() {
+                continue;
             }
             if let Some(mc_idx) = out_locked_mc_pre[oidx] {
                 unit_locked_mc[u.id] = Some(mc_idx);
@@ -1995,7 +2063,7 @@ pub fn fit_design(
                 ir.outputs[oidx].name.clone(),
                 db.macrocells[mc_idx].pad.clone(),
             );
-            if !u.fast_slew || !options.fast_slew_default {
+            if !u.fast_slew {
                 any_slow_slew_output = true;
             }
         }
@@ -2251,11 +2319,7 @@ pub fn fit_design(
             &mut fuses,
             mc_idx,
             "slew_rate",
-            if u.fast_slew && options.fast_slew_default {
-                "fast"
-            } else {
-                "slow"
-            },
+            if u.fast_slew { "fast" } else { "slow" },
         )?;
         set_mc_opt(
             &mut fuses,
@@ -2571,8 +2635,8 @@ pub fn fit_design(
         pin_summary,
     };
 
-    // Mandatory built-in round-trip fuse decoding & functional equivalence verification!
-    crate::verify::equiv::verify_fitted_bitstream(db, ir, &fit_res, &fit_res.fuses, options)?;
+    // Mandatory built-in round-trip fuse decoding & functional equivalence verification against pre-legalization IR!
+    crate::verify::equiv::verify_fitted_bitstream(db, &orig_ir, &fit_res, &fit_res.fuses, options)?;
 
     Ok(fit_res)
 }

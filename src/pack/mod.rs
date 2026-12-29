@@ -645,6 +645,7 @@ pub fn pack_design(
     guaranteed_gclks: &BTreeSet<(usize, bool)>,
     guaranteed_gclr: Option<(usize, bool)>,
     power_up_reset: Option<bool>,
+    respect_mc_constraints: bool,
 ) -> Result<Vec<PackedUnit>, String> {
     let mut units: Vec<PackedUnit> = Vec::new();
     let mut claimed_regs = vec![false; ir.registers.len()];
@@ -703,8 +704,20 @@ pub fn pack_design(
             if !claimed_regs[reg_idx] && !pt5_conflict {
                 claimed_regs[reg_idx] = true;
                 let mut clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
-                let mut ce_cube = reg.ce.as_ref().and_then(|s| s.cubes.first().copied());
-                let mut data_sop = reg.data.clone();
+                let ce_is_zero = reg.ce.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+                let mut ce_cube = if ce_is_zero {
+                    None
+                } else {
+                    reg.ce.as_ref().and_then(|s| s.cubes.first().copied())
+                };
+                let mut data_sop = if ce_is_zero {
+                    match reg.kind {
+                        StorageKind::Tff => Sop::zero(),
+                        StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                    }
+                } else {
+                    reg.data.clone()
+                };
                 // PT4 cannot be both product-term CLK and CE simultaneously
                 if matches!(clk, ClockSource::ProductTerm(_)) && ce_cube.is_some() {
                     let ce_s = reg.ce.as_ref().unwrap();
@@ -827,9 +840,25 @@ pub fn pack_design(
             continue;
         }
         let clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
-        let mut ce_cube = reg.ce.as_ref().and_then(|s| s.cubes.first().copied());
-        let mut data_sop = reg.data.clone();
-        let mut fast_in = reg.fast_input_pad.clone();
+        let ce_is_zero = reg.ce.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+        let mut ce_cube = if ce_is_zero {
+            None
+        } else {
+            reg.ce.as_ref().and_then(|s| s.cubes.first().copied())
+        };
+        let mut data_sop = if ce_is_zero {
+            match reg.kind {
+                StorageKind::Tff => Sop::zero(),
+                StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+            }
+        } else {
+            reg.data.clone()
+        };
+        let mut fast_in = if ce_is_zero {
+            None
+        } else {
+            reg.fast_input_pad.clone()
+        };
         if matches!(clk, ClockSource::ProductTerm(_)) && ce_cube.is_some() {
             let ce_s = reg.ce.as_ref().unwrap();
             let q = Sop::var(reg.signal, true);
@@ -890,6 +919,14 @@ pub fn pack_design(
                 continue;
             }
             if reg.init.or(power_up_reset) == Some(true) {
+                continue;
+            }
+            if respect_mc_constraints
+                && ir.mc_constraints.contains_key(&ir.signals[reg.signal].name)
+            {
+                continue;
+            }
+            if reg.ce.as_ref().map(|s| s.is_zero()).unwrap_or(false) {
                 continue;
             }
             let co_clk = units[b_uid].clk.clone().unwrap();

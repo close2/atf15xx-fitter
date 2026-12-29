@@ -6,7 +6,7 @@ const MAX_JED_FUSES: usize = 1_000_000;
 
 fn sanitize_jed_text(s: &str) -> String {
     s.chars()
-        .filter(|&c| c >= '\x20' || c == '\n' || c == '\r')
+        .filter(|&c| c.is_ascii() && ((c >= '\x20' && c != '\x7f') || c == '\n' || c == '\r'))
         .map(|c| if c == '*' { '_' } else { c })
         .collect()
 }
