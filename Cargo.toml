@@ -1,0 +1,12 @@
+[package]
+name = "atf15xx-fitter"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Open-source place-and-route fitter for Microchip/Atmel ATF15xx CPLDs"
+repository = "https://github.com/close2/atf15xx-fitter"
+readme = "README.md"
+keywords = ["cpld", "eda", "atf15xx", "pnr", "yosys"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
