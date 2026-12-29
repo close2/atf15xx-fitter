@@ -548,3 +548,287 @@ fn atf1508as_wide_64bit_counter_exceeds_single_block_uim() {
     assert_eq!(parsed.fuses, res.fit.fuses);
 }
 
+#[test]
+fn near_full_chip_scavenges_neighbor_foldbacks_to_fit() {
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    // 30 buried 1-PT D-FFs + 2 wide 11-cube combinational outputs on a 32-MC ATF1502AS (jtag off):
+    // without neighbor PT1 Foldback scavenging, 30 + 2*2 = 34 MCs > 32 MCs (cannot fit!).
+    let mut ir = CpldIr::new("full32_flb_scavenge");
+    let clk = ir.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let rst = ir.intern_signal("rst", SignalKind::InputPad).unwrap();
+    let din = ir.intern_signal("din", SignalKind::InputPad).unwrap();
+    ir.inputs.push(("clk".to_string(), clk));
+    ir.inputs.push(("rst".to_string(), rst));
+    ir.inputs.push(("din".to_string(), din));
+    ir.pin_constraints.insert("clk".to_string(), 43);
+    ir.pin_constraints.insert("rst".to_string(), 1);
+
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+    let g0 = mk_in("g0");
+    let g1 = mk_in("g1");
+    let g2 = mk_in("g2");
+    let x: [usize; 9] = [
+        mk_in("x0"),
+        mk_in("x1"),
+        mk_in("x2"),
+        mk_in("x3"),
+        mk_in("x4"),
+        mk_in("x5"),
+        mk_in("x6"),
+        mk_in("x7"),
+        mk_in("x8"),
+    ];
+
+    let mut sr = Vec::with_capacity(30);
+    for i in 0..30 {
+        let sig = ir.intern_signal(&format!("sr{i}"), SignalKind::Register).unwrap();
+        sr.push(sig);
+    }
+    for i in 0..30 {
+        let src = if i == 0 { din } else { sr[i - 1] };
+        ir.registers.push(IrRegister {
+            signal: sr[i],
+            kind: StorageKind::Dff,
+            data: Sop::var(src, true),
+            clk: Sop::var(clk, true),
+            ce: None,
+            ar: Some(Sop::var(rst, true)),
+            ap: None,
+            init: false,
+            fast_input_pad: None,
+        });
+    }
+
+    // Build two 11-cube combinational outputs:
+    // (g0 & (x0|x1|x2)) | (g1 & (x3|x4|x5)) | (g2 & (x6|x7|x8)) | (sr_a & sr_b) | (sr_c & sr_d)
+    let build_wide_out = |a: usize, b: usize, c: usize, d: usize| -> Sop {
+        let mut cubes = Vec::with_capacity(11);
+        for k in 0..3 {
+            cubes.push(Cube::tautology().with_lit(g0, true).with_lit(x[k], true));
+        }
+        for k in 3..6 {
+            cubes.push(Cube::tautology().with_lit(g1, true).with_lit(x[k], true));
+        }
+        for k in 6..9 {
+            cubes.push(Cube::tautology().with_lit(g2, true).with_lit(x[k], true));
+        }
+        cubes.push(Cube::tautology().with_lit(a, true).with_lit(b, true));
+        cubes.push(Cube::tautology().with_lit(c, true).with_lit(d, true));
+        Sop { cubes }
+    };
+
+    ir.outputs.push(IrOutput {
+        name: "out_a".to_string(),
+        data: build_wide_out(sr[11], sr[12], sr[13], sr[14]),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "out_b".to_string(),
+        data: build_wide_out(sr[26], sr[27], sr[28], sr[29]),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+
+    let mut opts = FitterOptions::default();
+    opts.jtag_enabled = false;
+    let res = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &opts)
+        .expect("32-MC ATF1502AS should scavenge neighbor PT1 foldbacks to fit 30 FFs + two 11-cube outputs");
+    assert_eq!(res.fit.used_macrocells, 32);
+    assert!(
+        res.fit.used_foldbacks >= 6,
+        "expected >= 6 foldbacks, got {}",
+        res.fit.used_foldbacks
+    );
+    assert_eq!(res.fit.max_cascade_hops, 0);
+}
+
+#[test]
+fn optimize_speed_flattens_critical_path_into_single_level_cascades() {
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+    use atf15xx_fitter::opt::{and_sop, or_sop};
+
+    let mut ir = CpldIr::new("speed_flatten_3lvl");
+    let mut mk_in = |name: &str| {
+        let s = ir.intern_signal(name, SignalKind::InputPad).unwrap();
+        ir.inputs.push((name.to_string(), s));
+        s
+    };
+
+    let clk = mk_in("clk");
+    let a: [usize; 6] = [mk_in("a0"), mk_in("a1"), mk_in("a2"), mk_in("a3"), mk_in("a4"), mk_in("a5")];
+    let b: [usize; 5] = [mk_in("b0"), mk_in("b1"), mk_in("b2"), mk_in("b3"), mk_in("b4")];
+    let c: [usize; 5] = [mk_in("c0"), mk_in("c1"), mk_in("c2"), mk_in("c3"), mk_in("c4")];
+    let d: [usize; 4] = [mk_in("d0"), mk_in("d1"), mk_in("d2"), mk_in("d3")];
+    let e0 = mk_in("e0");
+    let e1 = mk_in("e1");
+    let g0 = mk_in("g0");
+    ir.pin_constraints.insert("clk".to_string(), 43);
+
+    let n1_sig = ir.intern_signal("n1", SignalKind::CombNode).unwrap();
+    let n2a_sig = ir.intern_signal("n2a", SignalKind::CombNode).unwrap();
+    let n2b_sig = ir.intern_signal("n2b", SignalKind::CombNode).unwrap();
+    let q_sig = ir.intern_signal("q_out", SignalKind::Register).unwrap();
+
+    // Stage 1 (4 cubes so area mode keeps n1 uncollapsed):
+    // n1 = (a0 & a1) | (a2 & a3) | (a4 & a5) | (a0 & a2 & a4)
+    let n1_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(a[0], true).with_lit(a[1], true),
+            Cube::tautology().with_lit(a[2], true).with_lit(a[3], true),
+            Cube::tautology().with_lit(a[4], true).with_lit(a[5], true),
+            Cube::tautology().with_lit(a[0], true).with_lit(a[2], true).with_lit(a[4], true),
+        ],
+    };
+    ir.nodes.push(IrNode { signal: n1_sig, expr: n1_expr });
+
+    // Stage 2 (3 cubes each; collapsing n1 expands each to 6 cubes / 2 MCs so area mode keeps 3 levels)
+    let n2a_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(n1_sig, true).with_lit(b[0], true),
+            Cube::tautology().with_lit(b[1], true).with_lit(b[2], true),
+            Cube::tautology().with_lit(b[3], true).with_lit(b[4], true),
+        ],
+    };
+    let n2b_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(n1_sig, true).with_lit(c[0], true),
+            Cube::tautology().with_lit(c[1], true).with_lit(c[2], true),
+            Cube::tautology().with_lit(c[3], true).with_lit(c[4], true),
+        ],
+    };
+    ir.nodes.push(IrNode { signal: n2a_sig, expr: n2a_expr });
+    ir.nodes.push(IrNode { signal: n2b_sig, expr: n2b_expr });
+
+    let y0_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(n2a_sig, true).with_lit(d[0], true),
+            Cube::tautology().with_lit(n2b_sig, true).with_lit(d[1], true),
+            Cube::tautology().with_lit(e0, true).with_lit(e1, true),
+        ],
+    };
+    let y1_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(n2a_sig, true).with_lit(d[2], true),
+            Cube::tautology().with_lit(n2b_sig, true).with_lit(d[3], true),
+        ],
+    };
+    let q_expr = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(n2a_sig, true).with_lit(d[0], true),
+            Cube::tautology().with_lit(n2b_sig, true).with_lit(d[3], true),
+        ],
+    };
+    let mut a_or = Sop::zero();
+    for &ai in &a {
+        a_or = or_sop(&a_or, &Sop::var(ai, true));
+    }
+    let y_flb_expr = and_sop(&Sop::var(g0, true), &a_or);
+
+    ir.registers.push(IrRegister {
+        signal: q_sig,
+        kind: StorageKind::Dff,
+        data: q_expr,
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: false,
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "y0".to_string(),
+        data: y0_expr,
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "y1".to_string(),
+        data: y1_expr,
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "y_flb".to_string(),
+        data: y_flb_expr,
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q_out".to_string(),
+        data: Sop::var(q_sig, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+
+    let area_opts = FitterOptions::default();
+    let mut speed_opts = FitterOptions::default();
+    speed_opts.optimize_speed = true;
+
+    let res_area = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir.clone(), &area_opts)
+        .expect("area mode compile failed");
+    let res_speed = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &speed_opts)
+        .expect("speed mode compile failed");
+
+    assert!(
+        res_area.fit.max_comb_levels >= 3,
+        "expected >= 3 levels in area mode, got {}",
+        res_area.fit.max_comb_levels
+    );
+    assert_eq!(
+        res_speed.fit.max_comb_levels, 1,
+        "expected 1 level in speed mode, got {}",
+        res_speed.fit.max_comb_levels
+    );
+    assert!(
+        res_speed.fit.used_macrocells > res_area.fit.used_macrocells,
+        "expected speed mode ({}) to spend more MCs than area mode ({})",
+        res_speed.fit.used_macrocells,
+        res_area.fit.used_macrocells
+    );
+    assert_eq!(
+        res_speed.fit.used_foldbacks, 0,
+        "expected 0 foldbacks in speed mode, got {}",
+        res_speed.fit.used_foldbacks
+    );
+    assert!(
+        res_speed.fit.max_cascade_hops >= 1,
+        "expected parallel cascades in speed mode"
+    );
+    assert!(
+        res_speed.timing.max_tpd_ns < res_area.timing.max_tpd_ns,
+        "expected faster tPD in speed mode ({}) vs area mode ({})",
+        res_speed.timing.max_tpd_ns,
+        res_area.timing.max_tpd_ns
+    );
+    assert!(
+        res_speed.timing.est_fmax_mhz.unwrap() > res_area.timing.est_fmax_mhz.unwrap(),
+        "expected higher Fmax in speed mode ({:?}) vs area mode ({:?})",
+        res_speed.timing.est_fmax_mhz,
+        res_area.timing.est_fmax_mhz
+    );
+}
+

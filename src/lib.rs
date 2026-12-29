@@ -88,7 +88,39 @@ pub fn compile_design(
         .to_string();
 
     optimize_ir(&mut ir)?;
-    let fit = fit_design(db, &resolved_pkg, &mut ir, options)?;
+    let fit = if options.optimize_speed {
+        let area_baseline_ir = ir.clone();
+        let locked_caps =
+            crate::pnr::compute_locked_output_cube_caps(db, &resolved_pkg, &ir, options);
+        let mut chosen = None;
+        for pct in [100usize, 80, 0] {
+            let mut cand_ir = area_baseline_ir.clone();
+            if pct > 0 {
+                let target_mcs = (db.macrocells.len() * pct) / 100;
+                crate::opt::flatten_critical_paths_for_speed(
+                    &mut cand_ir,
+                    target_mcs,
+                    &locked_caps,
+                )?;
+            }
+            if let Ok(res) = fit_design(db, &resolved_pkg, &mut cand_ir, options) {
+                ir = cand_ir;
+                chosen = Some(res);
+                break;
+            }
+        }
+        match chosen {
+            Some(res) => res,
+            None => {
+                let mut fallback_opts = options.clone();
+                fallback_opts.optimize_speed = false;
+                ir = area_baseline_ir;
+                fit_design(db, &resolved_pkg, &mut ir, &fallback_opts)?
+            }
+        }
+    } else {
+        fit_design(db, &resolved_pkg, &mut ir, options)?
+    };
     let timing = analyze_timing(family, options.speed_grade, options.low_power, &fit);
 
     let header = format!(

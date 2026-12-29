@@ -394,6 +394,7 @@ pub struct FitterOptions {
     pub security: bool,
     pub speed_grade: u8,
     pub ues_ascii: Option<[u8; 2]>,
+    pub optimize_speed: bool,
 }
 
 impl Default for FitterOptions {
@@ -408,6 +409,7 @@ impl Default for FitterOptions {
             security: false,
             speed_grade: 10,
             ues_ascii: None,
+            optimize_speed: false,
         }
     }
 }

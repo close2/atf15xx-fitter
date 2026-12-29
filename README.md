@@ -20,15 +20,15 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 
 | Design | `fit1502` (default) | `fit1502` (max-opt) | `atf15xx-fitter` (ours) |
 | --- | --- | --- | --- |
-| `cnt16_ar_ce` (16-bit counter w/ AR & CE) | `21 MC / 74 PT / 36 UIM` (517 ms) | `17 MC / 32 PT / 32 UIM` (466 ms) | **`16 MC / 31 PT / 30 UIM`** (166 ms) |
-| `alu4_74181` (8-mode 4-bit ALU) | `32 MC / 148 PT / 59 UIM` (618 ms) | `FAIL` (717 ms) | **`23 MC / 95 PT / 36 UIM`** (1145 ms) |
-| `nes_mapper` (bidir bus, banking, IRQ timer) | `17 MC / 39 PT / 19 UIM` (466 ms) | `16 MC / 29 PT / 19 UIM` (416 ms) | **`15 MC / 22 PT / 19 UIM`** (350 ms) |
-| `spi_master` (8-bit SPI + divider + FSM) | `20 MC / 69 PT / 35 UIM` (315 ms) | `20 MC / 69 PT / 35 UIM` (264 ms) | **`17 MC / 54 PT / 32 UIM`** (276 ms) |
-| `uart_tx_8n1` (8N1 UART TX + prescaler) | `23 MC / 73 PT / 42 UIM` (264 ms) | `23 MC / 73 PT / 42 UIM` (264 ms) | **`19 MC / 68 PT / 36 UIM`** (353 ms) |
-| `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `4 MC / 13 PT / 13 UIM` (265 ms) | `FAIL` (315 ms) | **`3 MC / 12 PT / 12 UIM`** (390 ms) |
-| `foldback_mux_dec` (guarded 8-way decoder) | `3 MC / 9 PT / 26 UIM` (365 ms) | `3 MC / 9 PT / 26 UIM` (315 ms) | **`2 MC / 7 PT / 13 UIM`** (137 ms) |
-| `dense36_doubled` (24 outputs + 12 buried FFs) | `36 MC / 36 PT / 39 UIM` (366 ms)\* | `36 MC / 36 PT / 39 UIM` (315 ms)\* | **`24 MC / 36 PT / 39 UIM`** (125 ms) |
-| **Total (8 designs)** | **`156` rep. (`152` phys.) MC / `461` PT / `269` UIM** | **2 failures** | **`119` MC (`-23.7%` rep. / `-21.7%` phys.) / `325` PT (`-29.5%`) / `217` UIM (`-19.3%`)** |
+| `cnt16_ar_ce` (16-bit counter w/ AR & CE) | `21 MC / 74 PT / 36 UIM` (3295 ms) | `17 MC / 32 PT / 32 UIM` (721 ms) | **`16 MC / 31 PT / 30 UIM`** (284 ms) |
+| `alu4_74181` (8-mode 4-bit ALU) | `32 MC / 148 PT / 59 UIM` (785 ms) | `FAIL` (666 ms) | **`22 MC / 95 PT / 36 UIM`** (1795 ms) |
+| `nes_mapper` (bidir bus, banking, IRQ timer) | `17 MC / 39 PT / 19 UIM` (623 ms) | `16 MC / 29 PT / 19 UIM` (519 ms) | **`15 MC / 22 PT / 19 UIM`** (386 ms) |
+| `spi_master` (8-bit SPI + divider + FSM) | `20 MC / 69 PT / 35 UIM` (725 ms) | `20 MC / 69 PT / 35 UIM` (525 ms) | **`17 MC / 54 PT / 32 UIM`** (573 ms) |
+| `uart_tx_8n1` (8N1 UART TX + prescaler) | `23 MC / 73 PT / 42 UIM` (673 ms) | `23 MC / 73 PT / 42 UIM` (575 ms) | **`19 MC / 68 PT / 36 UIM`** (689 ms) |
+| `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `4 MC / 13 PT / 13 UIM` (570 ms) | `FAIL` (472 ms) | **`3 MC / 12 PT / 12 UIM`** (739 ms) |
+| `foldback_mux_dec` (guarded 8-way decoder) | `3 MC / 9 PT / 26 UIM` (522 ms) | `3 MC / 9 PT / 26 UIM` (471 ms) | **`2 MC / 7 PT / 13 UIM`** (194 ms) |
+| `dense36_doubled` (24 outputs + 12 buried FFs) | `36 MC / 36 PT / 39 UIM` (571 ms)\* | `36 MC / 36 PT / 39 UIM` (569 ms)\* | **`24 MC / 36 PT / 39 UIM`** (253 ms) |
+| **Total (8 designs)** | **`156` rep. (`152` phys.) MC / `461` PT / `269` UIM** | **2 failures** | **`118` MC (`-24.4%` rep. / `-22.4%` phys.) / `325` PT (`-29.5%`) / `217` UIM (`-19.3%`)** |
 
 \*`fit1502.exe` reports 36 logical macrocells on `dense36_doubled` (packed into the 32 physical macrocells of `ATF1502AS`), whereas `atf15xx-fitter` co-packs all 12 buried flip-flops onto `PT2` of the 24 output macrocells via Logic Doubling.
 
@@ -36,15 +36,15 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 
 | Design | Package | `fit1508` (default) | `fit1508` (max-opt) | `atf15xx-fitter` (ours) |
 | --- | --- | --- | --- | --- |
-| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `PLCC84` | `88 MC / 346 PT / 223 UIM` (816 ms) | `FAIL` (765 ms) | `96 MC /` **`269 PT (-22.3%) / 153 UIM (-31.4%)`** (1838 ms) |
-| `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `TQFP100` | `FAIL` (466 ms) | `FAIL` (415 ms) | **`80 MC / 200 PT / 164 UIM`** (2199 ms) |
-| `cnt64_ar_ce` (64-bit counter w/ AR & CE) | `PLCC84` | `FAIL` (566 ms) | `FAIL` (566 ms) | **`68 MC / 131 PT / 127 UIM`** (884 ms) |
-| `shift_alu48` (48-bit shift/counter + `|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (566 ms) | **`54 MC / 196 PT / 121 UIM`** (1360 ms) |
+| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `PLCC84` | `88 MC / 346 PT / 223 UIM` (1326 ms) | `FAIL` (1378 ms) | **`80 MC (-9.1%) / 221 PT (-36.1%) / 138 UIM (-38.1%)`** (3677 ms) |
+| `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `TQFP100` | `FAIL` (671 ms) | `FAIL` (521 ms) | **`80 MC / 200 PT / 164 UIM`** (4060 ms) |
+| `cnt64_ar_ce` (64-bit counter w/ AR & CE) | `PLCC84` | `FAIL` (874 ms) | `FAIL` (824 ms) | **`68 MC / 131 PT / 127 UIM`** (1361 ms) |
+| `shift_alu48` (48-bit shift/counter + `|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (820 ms) | **`54 MC / 196 PT / 121 UIM`** (2762 ms) |
 
 Why `atf15xx-fitter` wins on placement quality and fittability:
 - **RTL sharing + 256-variable SOP minimization:** `yosys/synth_atf15xx.ys` preserves Yosys `$alu` resource sharing without requiring an external `abc` binary, while `src/opt` minimizes both polarities, synthesizes `D`/`~D`/`T`/`~T` registers, exploits hardware `PT2`-XOR, and runs CSE plus fixed-point `ΔMC <= 0` node collapsing.
 - **40-wire UIM fan-in legalization:** Wide ripple-carry and comparator cones that exceed a single 16-MC Logic Block's 40-wire UIM limit (causing `fit1508.exe` to fail on `cnt64_ar_ce` or time out on `shift_alu48`) are automatically factored via order-independent wide-AND prefix reuse, wide-SOP partitioning, and pre-factor `D -> T` conversion.
-- **Dual-resource packing & Simulated Annealing:** Combines Logic Doubling, `fb_mux = comb` pin/feedback sharing, De Morgan `PT1` Foldback NAND compression, and `MC1`-aware cascade overflow spilling with a bit-parallel 40-slot UIM bipartite matcher inside a 24,000-step multi-reheat Simulated Annealing placer.
+- **Dual-resource packing, scarcity-aware neighbor `PT1` Foldback scavenging, speed mode & Simulated Annealing:** Combines Logic Doubling, `fb_mux = comb` pin/feedback sharing, self- and neighbor-`PT1` De Morgan Foldback NAND compression (automatically escalating to full scavenging with retry when macrocells or half-block boundaries are tight), an optional `-O speed` / `--optimize-speed` mode that spends spare macrocells to flatten critical paths into single-level SOPs with fast parallel cascades, and `MC1`-aware cascade overflow spilling with a bit-parallel 40-slot UIM bipartite matcher inside a 24,000-step multi-reheat Simulated Annealing placer.
 
 ## Architecture & Pipeline
 
@@ -66,10 +66,10 @@ flowchart LR
 | --- | --- |
 | [`src/frontend/`](src/frontend/) | Yosys gate-level JSON parser (with multiplicative deep-chain splitting so ripple comparators do not explode exponentially), Berkeley PLA / WinCUPL `.tt2` parser, and `.pin` constraint loader. |
 | [`src/ir/`](src/ir/) | Canonical `CpldIr` and 256-signal bit-parallel ternary cube algebra (`VarMask([u128; 2])`). |
-| [`src/opt/`](src/opt/) | Bit-parallel ESPRESSO-style SOP minimizer (`EXPAND`, `IRREDUNDANT`, unate-recursive Shannon tautology/complementation), 4-way `D`/`~D`/`T`/`~T` register synthesis, `PT2`-XOR bi-decomposition, CSE, fixed-point `ΔMC <= 0` collapsing, dead `CombNode` ID reuse, wide `D -> T` pre-conversion, order-independent wide-AND prefix reuse, wide-SOP partitioning, and half-block cascade cube-count capping. |
-| [`src/pack/`](src/pack/) | Dual-resource Logic Doubling (`IO.A = xt`, `FF.D = PT2`, `MC.FB = ffq`), `fb_mux = comb` output feedback sharing, `PT1` Foldback NAND compression, cascade chain sizing, and global clock/clear/OE eligibility tracking. |
-| [`src/pnr/`](src/pnr/) | Locked-pin cascade overflow legalization, unbonded-first / JTAG-buried-first contiguous half-block bin packing, `<200 ns` 40-bit bitwise UIM bipartite matcher with Hall-violator conflict diagnostics, 24,000-step multi-reheat Simulated Annealing placer (free moves, equal-width chain swaps, asymmetric `1`-chain ↔ `k`-unit cross-block swaps, input-pad swaps), and `GCLK1..3`/`GCLR`/`GOE1..6` promotion. |
-| [`src/timing/`](src/timing/) | Datasheet Static Timing Analysis (`tPD`, `tSU`, `tCO`, estimated `Fmax`) for speed grades `-7`, `-10`, and `-15`, plus low-power mode penalty. |
+| [`src/opt/`](src/opt/) | Bit-parallel ESPRESSO-style SOP minimizer (`EXPAND`, `IRREDUNDANT`, unate-recursive Shannon tautology/complementation), 4-way `D`/`~D`/`T`/`~T` register synthesis, `PT2`-XOR bi-decomposition, CSE, fixed-point `ΔMC <= 0` collapsing, dead `CombNode` ID reuse, wide `D -> T` pre-conversion, order-independent wide-AND prefix reuse, wide-SOP partitioning, polarity-aware half-block cascade cube-count capping, and `flatten_critical_paths_for_speed` for `-O speed`. |
+| [`src/pack/`](src/pack/) | Dual-resource Logic Doubling (`IO.A = xt`, `FF.D = PT2`, `MC.FB = ffq`), `fb_mux = comb` output feedback sharing, shared Foldback NAND compression simulator (with speed-mode cascade-over-foldback promotion), scarcity-aware `plan_neighbor_foldbacks` planner, cascade chain sizing, and global clock/clear/OE eligibility tracking. |
+| [`src/pnr/`](src/pnr/) | Foldback-aware locked-pin cascade overflow legalization, unbonded-first / JTAG-buried-first contiguous half-block bin packing, adaptive scarcity placement retry loop with per-block `PT1` donor supply/demand tracking, `<200 ns` 40-bit bitwise UIM bipartite matcher with Hall-violator conflict diagnostics, 24,000-step multi-reheat Simulated Annealing placer, exact topological `max_comb_levels` calculation, and `GCLK1..3`/`GCLR`/`GOE1..6` promotion. |
+| [`src/timing/`](src/timing/) | Datasheet Static Timing Analysis (`tPD`, `tSU`, `tCO`, estimated `Fmax`) for speed grades `-7`, `-10`, and `-15`, accounting for intermediate feedback routing hops, Foldback NANDs, cascades, and low-power mode penalty. |
 | [`src/verify/`](src/verify/) | Independent 32-row silicon macrocell truth-table `.jed` decoder and cycle-accurate equivalence verifier executed automatically on every compile (exhaustive up to 12 variables, deterministic PRNG coverage above). |
 | [`src/bitstream/`](src/bitstream/) | JESD3-C `.jed` writer/parser (with fuse and transmission checksums), OpenOCD-ready JTAG `.svf` generator (safe row-512 JTAG-lock ordering and leading-zero hex padding), and `.fit` report formatter. |
 | [`src/chipdb/`](src/chipdb/) | Embedded gzip-compressed fuse databases and default template `.jed` files for `ATF1502AS`, `ATF1504AS`, and `ATF1508AS`. |
@@ -137,6 +137,8 @@ data[0] = 8
 | `-ifmt, --format <FMT>` | Input format: `auto`, `json`, `tt2`, `pla` |
 | `-preassign <MODE>` | Pin constraint handling: `keep` (default), `try`, `ignore` |
 | `-tpd, --speed <GRADE>` | Speed grade in ns: `7`, `10` (default), `15` |
+| `-O, --opt <area\|speed>` | Optimization goal: `area` (default) or `speed` (e.g. `alu4_74181`: `49.5 ns` → `33.4 ns` tPD on `-10`, spending 2 spare MCs) |
+| `--optimize-speed` | Shorthand for `-O speed`: flatten critical paths into single-level SOP + parallel cascades |
 | `--jtag <on\|off>` | Reserve JTAG ISP pins (default: `on`) |
 | `--pin-keeper <on\|off>` | Enable bus-keeper termination (default: `off`) |
 | `-str, -strategy <KEY=VAL>` | Legacy strategy options (`JTAG`, `pin_keep`, `mc_power`, `open_drain`, `output_fast`, `security`, `ues`, `pinfile`, …) |
@@ -145,7 +147,7 @@ data[0] = 8
 
 - [`data/`](data/) — Compressed chip databases (`atf1502as.json.gz`, `atf1504as.json.gz`, `atf1508as.json.gz`) and default template `.jed` files.
 - [`yosys/synth_atf15xx.ys`](yosys/synth_atf15xx.ys) — Yosys synthesis script (`synth -flatten -noabc` + `dfflegalize` + `simplemap` + `opt_clean -purge`).
-- [`tests/integration.rs`](tests/integration.rs) — End-to-end tests covering all three device families, Yosys JSON, `.tt2`/PLA, `PT2`-XOR, Foldback NAND, `MC1`-locked cascade overflow, Logic Doubling, 64-bit wide-cone DFF factoring, and SVF row-512 safety padding.
+- [`tests/integration.rs`](tests/integration.rs) — End-to-end tests covering all three device families, Yosys JSON, `.tt2`/PLA, `PT2`-XOR, Foldback NAND, neighbor `PT1` Foldback scavenging on a 100%-full 32-MC chip, `-O speed` critical-path flattening into single-level parallel cascades, `MC1`-locked cascade overflow, Logic Doubling, 64-bit wide-cone DFF factoring, and SVF row-512 safety padding.
 - [`tools/fuzz_1508.py`](tools/fuzz_1508.py) — Parallel clean-room `ATF1508AS` fuse-map fuzzer (generates `data/atf1508as.json.gz` and `data/atf1508as_template.jed`, verifying affine pair-linearity, `GOE1..6` split symmetry, 8-block canonical UIM mirror closure, and all 320 product-term crosspoint columns).
 - [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) — Head-to-head QoR benchmark harness comparing `atf15xx-fitter` against Atmel `fit1502.exe` and `fit1508.exe` (requires locally supplied vendor binaries in gitignored `vendor/`).
 

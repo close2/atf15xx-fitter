@@ -84,6 +84,139 @@ pub struct PackedUnit {
     pub oe: OeSource,
     pub open_drain: bool,
     pub fast_slew: bool,
+    /// Number of external neighbor `PT1` Foldback NAND slots borrowed inside the same Logic Block
+    /// to compress `cone.sum_cubes` and save cascade donor macrocells.
+    pub borrowed_flbs: usize,
+    /// When true (speed mode), prefer fast parallel cascade donors over slower Foldback NANDs.
+    pub prefer_cascade_over_foldback: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EncCube {
+    pub cube: Cube,
+    pub flb_mask: u16,
+}
+
+/// Find the largest group of `>= min_group_len` cubes of form `Prefix & l_1 | ... | Prefix & l_k`
+/// sharing the same `flb_mask` that can be factored via De Morgan Foldback NAND `PT1 -> MC.FLB`.
+pub fn find_best_foldback_group(
+    cubes: &[EncCube],
+    min_group_len: usize,
+) -> Option<(Vec<usize>, Cube, Cube, u16)> {
+    let mut best: Option<(Vec<usize>, Cube, Cube, u16)> = None;
+    for ec in cubes {
+        let mut vars = ec.cube.used_vars_mask();
+        while let Some(v) = vars.pop_first() {
+            let bit = VarMask::bit(v);
+            let prefix = Cube {
+                pos: ec.cube.pos & !bit,
+                neg: ec.cube.neg & !bit,
+            };
+            let flb_m = ec.flb_mask;
+            let p_used = prefix.used_vars_mask();
+
+            let mut group_indices = Vec::new();
+            let mut neg_lits_cube = Cube::tautology();
+            let mut seen_vars = VarMask::ZERO;
+
+            for (j, cand) in cubes.iter().enumerate() {
+                if cand.flb_mask != flb_m {
+                    continue;
+                }
+                if (cand.cube.pos & prefix.pos) != prefix.pos
+                    || (cand.cube.neg & prefix.neg) != prefix.neg
+                {
+                    continue;
+                }
+                let extra = cand.cube.used_vars_mask() & !p_used;
+                if extra.count_ones() != 1 || !(seen_vars & extra).is_empty() {
+                    continue;
+                }
+                let ev = extra.first_var().unwrap();
+                let pol = !(cand.cube.pos & extra).is_empty();
+                seen_vars |= extra;
+                neg_lits_cube = neg_lits_cube.with_lit(ev, !pol);
+                group_indices.push(j);
+            }
+
+            if group_indices.len() >= min_group_len && !neg_lits_cube.is_contradiction() {
+                if best
+                    .as_ref()
+                    .map(|b| group_indices.len() > b.0.len())
+                    .unwrap_or(true)
+                {
+                    best = Some((group_indices, prefix, neg_lits_cube, flb_m));
+                }
+            }
+        }
+        if best.as_ref().map(|b| b.0.len() >= 6).unwrap_or(false) {
+            break;
+        }
+    }
+    best
+}
+
+/// Returns `(required_cascade_donors, actual_borrowed_used)` given `n_borrowed` external
+/// neighbor `PT1` Foldbacks (`min_group_len = 2`, 0 local sum slots lost) plus optional
+/// self-`PT1` Foldback (`min_group_len = 3`, 1 local sum slot used).
+pub fn simulate_foldback_donors(
+    sum_cubes: &[Cube],
+    local_slots: usize,
+    n_borrowed: usize,
+) -> (usize, usize) {
+    simulate_foldback_donors_ext(sum_cubes, local_slots, n_borrowed, true)
+}
+
+/// Extended donor simulator allowing self-`PT1` Foldback NAND compression to be disabled in speed mode.
+pub fn simulate_foldback_donors_ext(
+    sum_cubes: &[Cube],
+    local_slots: usize,
+    n_borrowed: usize,
+    allow_self_flb: bool,
+) -> (usize, usize) {
+    let cap_b = n_borrowed.min(12);
+    let mut enc_sum: Vec<EncCube> = sum_cubes
+        .iter()
+        .map(|&cube| EncCube { cube, flb_mask: 0 })
+        .collect();
+    let mut actual_borrowed = 0usize;
+    for b in 0..cap_b {
+        if enc_sum.len() <= local_slots {
+            break;
+        }
+        if let Some((grp, prefix, _flb_c, prev_flb)) = find_best_foldback_group(&enc_sum, 2) {
+            let mut next_sum = Vec::with_capacity(enc_sum.len() - grp.len() + 1);
+            for (idx, item) in enc_sum.into_iter().enumerate() {
+                if !grp.contains(&idx) {
+                    next_sum.push(item);
+                }
+            }
+            next_sum.push(EncCube {
+                cube: prefix,
+                flb_mask: prev_flb | (1u16 << b),
+            });
+            enc_sum = next_sum;
+            actual_borrowed += 1;
+        } else {
+            break;
+        }
+    }
+    if enc_sum.len() <= local_slots {
+        return (0, actual_borrowed);
+    }
+    if allow_self_flb && local_slots >= 2 {
+        if let Some((grp, ..)) = find_best_foldback_group(&enc_sum, 3) {
+            let compressed = enc_sum.len() - grp.len() + 1;
+            let rem_local = local_slots - 1;
+            let d = if compressed <= rem_local {
+                0
+            } else {
+                (compressed - rem_local).div_ceil(5)
+            };
+            return (d, actual_borrowed);
+        }
+    }
+    ((enc_sum.len() - local_slots).div_ceil(5), actual_borrowed)
 }
 
 impl PackedUnit {
@@ -141,28 +274,41 @@ impl PackedUnit {
         slots
     }
 
+    pub fn is_placed_on_mc(&self) -> bool {
+        !(self.output_idx.is_some()
+            && matches!(self.oe, OeSource::Disabled)
+            && self.primary_reg_idx.is_none())
+    }
+
+    pub fn can_donate_pt1(&self) -> bool {
+        if !self.is_placed_on_mc()
+            || self.borrowed_flbs > 0
+            || (self.fast_input_pad.is_some()
+                && self.primary_reg_idx.is_some()
+                && self.copacked_reg.is_none())
+        {
+            return false;
+        }
+        self.cone.sum_cubes.len() + 1 <= self.guaranteed_local_sum_slots()
+    }
+
+    pub fn donors_with_borrowed(&self, n_borrowed: usize) -> (usize, usize) {
+        if self.fast_input_pad.is_some()
+            && self.primary_reg_idx.is_some()
+            && self.copacked_reg.is_none()
+        {
+            return (0, 0);
+        }
+        simulate_foldback_donors_ext(
+            &self.cone.sum_cubes,
+            self.guaranteed_local_sum_slots(),
+            n_borrowed,
+            !self.prefer_cascade_over_foldback,
+        )
+    }
+
     pub fn required_cascade_donors(&self) -> usize {
-        if self.fast_input_pad.is_some() && self.primary_reg_idx.is_some() && self.copacked_reg.is_none() {
-            return 0;
-        }
-        let n_sum = self.cone.sum_cubes.len();
-        let local = self.guaranteed_local_sum_slots();
-        if n_sum <= local {
-            return 0;
-        }
-        // Account for self-PT1 Foldback NAND prefix compression when estimating cascade donors
-        if local >= 2 {
-            let max_grp = max_common_prefix_group(&self.cone.sum_cubes);
-            if max_grp >= 3 {
-                let compressed = n_sum - max_grp + 1;
-                let rem_local = local - 1; // PT1 used for foldback
-                if compressed <= rem_local {
-                    return 0;
-                }
-                return (compressed - rem_local).div_ceil(5);
-            }
-        }
-        (n_sum - local).div_ceil(5)
+        self.donors_with_borrowed(self.borrowed_flbs).0
     }
 
     /// Mask of all `CpldIr` signal IDs read through the UIM by this unit (including control fallbacks).
@@ -254,33 +400,145 @@ impl PackedUnit {
     }
 }
 
-fn max_common_prefix_group(cubes: &[Cube]) -> usize {
-    let mut best = 0usize;
-    for c in cubes {
-        let mut vars = c.used_vars_mask();
-        while let Some(v) = vars.pop_first() {
-            let bit = VarMask::bit(v);
-            let prefix = Cube {
-                pos: c.pos & !bit,
-                neg: c.neg & !bit,
+/// Scarcity-aware assignment of neighbor `PT1 -> MC.FLB` Foldback NAND borrowing across
+/// macrocells to satisfy locked half-block cascade boundaries and reduce macrocell demand.
+pub fn plan_neighbor_foldbacks(
+    units: &mut [PackedUnit],
+    unit_locked_mc: &[Option<usize>],
+    locked_max_donors: &[usize],
+    max_macrocells: usize,
+    force_max_scarcity: bool,
+    optimize_speed: bool,
+) {
+    for u in units.iter_mut() {
+        u.borrowed_flbs = 0;
+        u.prefer_cascade_over_foldback = false;
+    }
+    let mut cur_total_mcs: usize = units
+        .iter()
+        .filter(|u| u.is_placed_on_mc())
+        .map(|u| 1 + u.required_cascade_donors())
+        .sum();
+
+    // Speed cascade promotion: replace slower 3.5 ns self-PT1 Foldback NANDs with fast 1.0 ns
+    // parallel cascade donors (up to 3 hops) when spare macrocells fit within device capacity.
+    if optimize_speed && !force_max_scarcity {
+        let mut order: Vec<usize> = (0..units.len())
+            .filter(|&uid| units[uid].is_placed_on_mc())
+            .collect();
+        order.sort_by_key(|&uid| std::cmp::Reverse(units[uid].cone.sum_cubes.len()));
+        for uid in order {
+            let d_cur = units[uid].required_cascade_donors();
+            let d_fast = simulate_foldback_donors_ext(
+                &units[uid].cone.sum_cubes,
+                units[uid].guaranteed_local_sum_slots(),
+                0,
+                false,
+            )
+            .0;
+            let cap = if unit_locked_mc[uid].is_some() {
+                locked_max_donors[uid]
+            } else {
+                7
             };
-            let p_used = prefix.used_vars_mask();
-            let mut seen = VarMask::ZERO;
-            let mut cnt = 0usize;
-            for cand in cubes {
-                if (cand.pos & prefix.pos) != prefix.pos || (cand.neg & prefix.neg) != prefix.neg {
-                    continue;
-                }
-                let extra = cand.used_vars_mask() & !p_used;
-                if extra.count_ones() == 1 && (seen & extra).is_empty() {
-                    seen |= extra;
-                    cnt += 1;
-                }
+            let extra = d_fast.saturating_sub(d_cur);
+            if d_fast <= cap && d_fast <= 3 && cur_total_mcs + extra <= max_macrocells {
+                units[uid].prefer_cascade_over_foldback = true;
+                cur_total_mcs += extra;
             }
-            best = best.max(cnt);
         }
     }
-    best
+
+    let supply = units.iter().filter(|u| u.can_donate_pt1()).count();
+    if supply == 0 {
+        return;
+    }
+    let mut used_supply = 0usize;
+
+    // Phase 1: Satisfy locked units whose cascade donors exceed upstream half-block headroom.
+    for uid in 0..units.len() {
+        if unit_locked_mc[uid].is_none() {
+            continue;
+        }
+        let cap = locked_max_donors[uid];
+        if units[uid].required_cascade_donors() > cap && units[uid].prefer_cascade_over_foldback {
+            let old_d = units[uid].required_cascade_donors();
+            units[uid].prefer_cascade_over_foldback = false;
+            let new_d = units[uid].required_cascade_donors();
+            cur_total_mcs -= old_d.saturating_sub(new_d);
+        }
+        while units[uid].required_cascade_donors() > cap {
+            let old_d = units[uid].required_cascade_donors();
+            let old_b = units[uid].borrowed_flbs;
+            let mut chosen: Option<(usize, usize, usize)> = None;
+            for target_b in (old_b + 1)..=6 {
+                let (d_new, actual_b) = units[uid].donors_with_borrowed(target_b);
+                if actual_b > old_b
+                    && d_new < old_d
+                    && used_supply + (actual_b - old_b) <= supply
+                    && actual_b + 1 + d_new <= 15
+                {
+                    chosen = Some((d_new, actual_b, actual_b - old_b));
+                    break;
+                }
+            }
+            let Some((d_new, actual_b, delta_b)) = chosen else {
+                break;
+            };
+            used_supply += delta_b;
+            cur_total_mcs -= old_d - d_new;
+            units[uid].borrowed_flbs = actual_b;
+        }
+    }
+
+    // Phase 2: Adaptive scarcity & opportunistic macrocell reduction.
+    loop {
+        if optimize_speed && !force_max_scarcity && cur_total_mcs <= max_macrocells {
+            break;
+        }
+        let scarce = force_max_scarcity || cur_total_mcs > max_macrocells;
+        let supply_cap = if scarce { supply } else { (supply * 3) / 4 };
+        let max_b_per_unit = if scarce { 6 } else { 4 };
+        let max_b_per_saved_mc = if scarce { 5 } else { 3 };
+
+        let mut best: Option<((usize, std::cmp::Reverse<usize>, usize), usize, usize, usize, usize)> =
+            None;
+        for uid in 0..units.len() {
+            if !units[uid].is_placed_on_mc() {
+                continue;
+            }
+            let cur_d = units[uid].required_cascade_donors();
+            if cur_d == 0 {
+                continue;
+            }
+            let cur_b = units[uid].borrowed_flbs;
+            for target_b in (cur_b + 1)..=max_b_per_unit {
+                let (d_new, actual_b) = units[uid].donors_with_borrowed(target_b);
+                if d_new >= cur_d || actual_b <= cur_b {
+                    continue;
+                }
+                let delta_b = actual_b - cur_b;
+                if used_supply + delta_b > supply_cap || actual_b + 1 + d_new > 15 {
+                    continue;
+                }
+                let saved_mcs = cur_d - d_new;
+                if delta_b > max_b_per_saved_mc * saved_mcs {
+                    continue;
+                }
+                let key = ((delta_b * 16) / saved_mcs, std::cmp::Reverse(cur_d), uid);
+                if best.as_ref().map(|b| key < b.0).unwrap_or(true) {
+                    best = Some((key, uid, actual_b, delta_b, saved_mcs));
+                }
+            }
+        }
+
+        let Some((_, best_uid, best_actual_b, delta_b, saved_mcs)) = best else {
+            break;
+        };
+        used_supply += delta_b;
+        cur_total_mcs -= saved_mcs;
+        units[best_uid].borrowed_flbs = best_actual_b;
+    }
 }
 
 fn single_input_literal(ir: &CpldIr, cube: Cube) -> Option<(usize, bool)> {
@@ -420,6 +678,8 @@ pub fn pack_design(
                 oe: OeSource::Disabled,
                 open_drain: out.open_drain,
                 fast_slew: out.fast_slew,
+                borrowed_flbs: 0,
+                prefer_cascade_over_foldback: false,
             });
             continue;
         }
@@ -473,6 +733,8 @@ pub fn pack_design(
                     oe,
                     open_drain: out.open_drain,
                     fast_slew: out.fast_slew,
+                    borrowed_flbs: 0,
+                    prefer_cascade_over_foldback: false,
                 });
                 continue;
             }
@@ -512,6 +774,8 @@ pub fn pack_design(
             oe,
             open_drain: out.open_drain,
             fast_slew: out.fast_slew,
+            borrowed_flbs: 0,
+            prefer_cascade_over_foldback: false,
         });
     }
 
@@ -539,6 +803,8 @@ pub fn pack_design(
             oe: OeSource::Disabled,
             open_drain: false,
             fast_slew: true,
+            borrowed_flbs: 0,
+            prefer_cascade_over_foldback: false,
         });
     }
 
@@ -587,6 +853,8 @@ pub fn pack_design(
             oe: OeSource::Disabled,
             open_drain: false,
             fast_slew: true,
+            borrowed_flbs: 0,
+            prefer_cascade_over_foldback: false,
         });
     }
 

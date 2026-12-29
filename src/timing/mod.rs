@@ -115,10 +115,21 @@ pub fn analyze_timing(
         } else {
             p.t_glob
         };
-        let data_delay = p.t_in + max_levels * (p.t_lad + lp) + max_cascade * p.t_pexp;
+        let extra_hops = (max_levels - 1.0).max(0.0);
+        let flb_delay = usize::from(fit.used_foldbacks > 0) as f64 * p.t_sexp;
+        let data_delay = p.t_in
+            + max_levels * (p.t_lad + lp)
+            + extra_hops * p.t_rd
+            + max_cascade * p.t_pexp
+            + flb_delay;
         let tsu = (data_delay + p.t_su_int - clk_delay).max(p.t_fin + p.t_su_int);
         let tco = clk_delay + p.t_rd + od;
-        let internal_period = p.t_rd + max_levels * (p.t_lad + lp) + max_cascade * p.t_pexp + p.t_su_int;
+        let internal_period = p.t_rd
+            + max_levels * (p.t_lad + lp)
+            + extra_hops * p.t_rd
+            + max_cascade * p.t_pexp
+            + flb_delay
+            + p.t_su_int;
         let fmax = 1000.0 / internal_period;
         (tsu, tco, Some(fmax))
     } else {

@@ -35,6 +35,8 @@ fn print_usage() {
          \x20 -ifmt, --format <FMT>       Input format: auto, json, tt2, pla\n\
          \x20 -preassign <MODE>           Pin constraint handling: keep (default), try, ignore\n\
          \x20 -tpd, --speed <GRADE>       Speed grade in ns: 7, 10 (default), 15\n\
+         \x20 -O, --opt <area|speed>      Optimization goal: area (default) or speed\n\
+         \x20 --optimize-speed            Spend spare macrocells to flatten critical paths into parallel cascades\n\
          \x20 --jtag <on|off>             Reserve JTAG ISP pins (default: on)\n\
          \x20 --pin-keeper <on|off>       Enable bus-keeper termination (default: off)\n\
          \x20 -str, -strategy <KEY=VAL>   Legacy Atmel strategy option (JTAG=off, pin_keep=on, output_fast=off, ...)\n\
@@ -100,8 +102,14 @@ fn apply_strategy_kv(
             other => return Err(format!("unknown input format '{other}'")),
         },
         "pinfile" => *pin_file = Some(PathBuf::from(val.trim())),
+        "optimize_speed" | "opt_speed" | "speed_opt" => opts.optimize_speed = parse_on_off(val)?,
+        "optimize" => match val.trim().to_ascii_lowercase().as_str() {
+            "speed" => opts.optimize_speed = true,
+            "area" => opts.optimize_speed = false,
+            _ => {}
+        },
         // Benign legacy optimization hints accepted for drop-in script compatibility
-        "optimize" | "xor_synthesis" | "foldback_logic" | "cascade_logic" | "logic_doubling"
+        "xor_synthesis" | "foldback_logic" | "cascade_logic" | "logic_doubling"
         | "push_gate" | "latch_synthesis" | "soft_buffer" | "fast_inlatch" | "power_reset"
         | "tdi_pullup" | "tms_pullup" | "gclk_itd" | "verilog_sim" | "vhdl_sim" | "out_edif"
         | "lib" | "debug" => {}
@@ -134,6 +142,15 @@ fn run() -> Result<(), String> {
         // Support `--opt=val`
         if let Some((flag, inline_val)) = a.split_once('=') {
             if flag.starts_with('-') {
+                if flag == "-O" || flag.eq_ignore_ascii_case("--opt") {
+                    opts.optimize_speed = match inline_val.trim().to_ascii_lowercase().as_str() {
+                        "speed" => true,
+                        "area" => false,
+                        other => return Err(format!("expected area or speed for {flag}, got '{other}'")),
+                    };
+                    i += 1;
+                    continue;
+                }
                 let norm = flag.to_ascii_lowercase();
                 match norm.as_str() {
                     "-i" | "--input" => input_path = Some(PathBuf::from(inline_val)),
@@ -154,6 +171,9 @@ fn run() -> Result<(), String> {
                             .parse()
                             .map_err(|_| format!("invalid speed grade '{inline_val}'"))?;
                     }
+                    "--optimize-speed" | "--opt-speed" => {
+                        opts.optimize_speed = parse_on_off(inline_val)?;
+                    }
                     "--jtag" => opts.jtag_enabled = parse_on_off(inline_val)?,
                     "--pin-keeper" => opts.pin_keeper = parse_on_off(inline_val)?,
                     "-ifmt" | "--format" => {
@@ -164,6 +184,18 @@ fn run() -> Result<(), String> {
                 i += 1;
                 continue;
             }
+        }
+
+        if a == "-O" || a.eq_ignore_ascii_case("--opt") {
+            i += 1;
+            let v = args.get(i).ok_or_else(|| format!("missing argument for {a}"))?;
+            opts.optimize_speed = match v.trim().to_ascii_lowercase().as_str() {
+                "speed" => true,
+                "area" => false,
+                other => return Err(format!("expected area or speed for {a}, got '{other}'")),
+            };
+            i += 1;
+            continue;
         }
 
         match a.to_ascii_lowercase().as_str() {
@@ -241,6 +273,9 @@ fn run() -> Result<(), String> {
                 opts.speed_grade = v
                     .parse()
                     .map_err(|_| format!("invalid speed grade '{v}'"))?;
+            }
+            "--optimize-speed" | "--opt-speed" => {
+                opts.optimize_speed = true;
             }
             "--jtag" => {
                 i += 1;

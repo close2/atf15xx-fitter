@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::chipdb::{ChipDb, SignalSource};
 use crate::ir::{CpldIr, Cube, FitterOptions, IrNode, PreassignMode, SignalKind, Sop, StorageKind, VarMask};
 use crate::opt::synthesize_comb_cone;
-use crate::pack::{ClearSource, ClockSource, OeSource, PackedUnit, pack_design};
+use crate::pack::{ClearSource, ClockSource, EncCube, OeSource, PackedUnit, find_best_foldback_group, pack_design};
 use crate::pnr::uim::route_block_uim;
 
 #[derive(Debug, Clone)]
@@ -50,6 +50,86 @@ impl Rng64 {
     }
 }
 
+/// Compute conservative per-output sum-product-term cube caps imposed by pin-locked
+/// half-block cascade boundaries (used by speed-mode critical-path flattening).
+pub fn compute_locked_output_cube_caps(
+    db: &ChipDb,
+    package: &str,
+    ir: &CpldIr,
+    options: &FitterOptions,
+) -> BTreeMap<usize, usize> {
+    let mut caps = BTreeMap::new();
+    if options.preassign == PreassignMode::Ignore {
+        return caps;
+    }
+    let Some(pkg_pins) = db.packages.get(package) else {
+        return caps;
+    };
+    let mut locked_out_mcs: BTreeSet<usize> = BTreeSet::new();
+    let mut out_locked_mc: Vec<Option<usize>> = vec![None; ir.outputs.len()];
+    for (oidx, out) in ir.outputs.iter().enumerate() {
+        if let Some(&pin) = ir.pin_constraints.get(&out.name) {
+            if let Some(pad) = db.pin_to_pad(package, pin) {
+                if let Some(mc_idx) = db.pad_to_macrocell(pad) {
+                    if pkg_pins.contains_key(pad) {
+                        locked_out_mcs.insert(mc_idx);
+                        out_locked_mc[oidx] = Some(mc_idx);
+                    }
+                }
+            }
+        }
+    }
+    for (oidx, opt_mc) in out_locked_mc.into_iter().enumerate() {
+        let Some(mc_idx) = opt_mc else {
+            continue;
+        };
+        let half_start = (mc_idx / 8) * 8;
+        let mut max_donors = 0usize;
+        let mut cursor = mc_idx;
+        while cursor > half_start {
+            let prev = cursor - 1;
+            if locked_out_mcs.contains(&prev) {
+                break;
+            }
+            max_donors += 1;
+            cursor = prev;
+        }
+        let mut local_cap = 5usize;
+        if let Some(ridx) = ir.outputs[oidx].direct_reg {
+            let reg = &ir.registers[ridx];
+            if reg.ce.is_some()
+                || reg
+                    .clk
+                    .cubes
+                    .first()
+                    .map(|c| c.literal_count() > 1)
+                    .unwrap_or(false)
+            {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            if reg.ap.is_some() || ir.outputs[oidx].oe.is_some() {
+                local_cap = local_cap.saturating_sub(1);
+            }
+            if let Some(ref ar_s) = reg.ar {
+                let is_pin_r = ar_s.cubes.len() == 1
+                    && ar_s.cubes[0].literal_count() == 1
+                    && ir
+                        .pin_constraints
+                        .get(&ir.signals[ar_s.cubes[0].used_vars_mask().first_var().unwrap_or(0)].name)
+                        .and_then(|&p| db.pin_to_pad(package, p))
+                        == Some("R");
+                if !is_pin_r {
+                    local_cap = local_cap.saturating_sub(1);
+                }
+            }
+        } else if ir.outputs[oidx].oe.is_some() {
+            local_cap = local_cap.saturating_sub(1);
+        }
+        caps.insert(oidx, local_cap + max_donors * 5);
+    }
+    caps
+}
+
 /// Split excess sum product terms off a pin-locked unit that lacks enough upstream cascade slots
 /// in its 8-MC half-block, creating movable auxiliary buried `CombNode`s.
 fn legalize_locked_cascades(
@@ -81,6 +161,19 @@ fn legalize_locked_cascades(
             }
         }
     }
+
+    // Count registers likely to have an idle PT1 Foldback slot (`sum_cubes <= 2`, no AP)
+    let pt1_donor_supply = ir
+        .registers
+        .iter()
+        .filter(|r| {
+            r.ap.is_none()
+                && crate::opt::synthesize_reg_cone(r.kind, r.signal, &r.data)
+                    .sum_cubes
+                    .len()
+                    <= 2
+        })
+        .count();
 
     // Check each locked combinational or registered output for cascade blockage in its 8-MC half-block
     for oidx in 0..ir.outputs.len() {
@@ -127,8 +220,12 @@ fn legalize_locked_cascades(
                     local_cap = local_cap.saturating_sub(1);
                 }
             }
-            let max_cubes = local_cap + max_donors * 5;
-            if cone.sum_cubes.len() > max_cubes && reg.kind == StorageKind::Dff {
+            let (min_d, needed_b) = crate::pack::simulate_foldback_donors(
+                &cone.sum_cubes,
+                local_cap,
+                pt1_donor_supply.min(6),
+            );
+            if (min_d > max_donors || needed_b + 1 + min_d > 15) && reg.kind == StorageKind::Dff {
                 // Factor D into a movable buried CombNode (`D = helper_node`, 1 cube!)
                 let helper_name = format!("$cas_d_{oidx}_{}", ir.signals.len());
                 let sig_id = ir.intern_signal(&helper_name, SignalKind::CombNode)?;
@@ -165,36 +262,13 @@ fn legalize_locked_cascades(
                 local_cap = local_cap.saturating_sub(1);
             }
             let max_cubes = local_cap + max_donors * 5;
-            // Account for self-PT1 Foldback NAND prefix compression before spilling
-            let fits_with_foldback = if local_cap >= 2 && cone.sum_cubes.len() > max_cubes {
-                let mut best_grp = 0usize;
-                for c in &cone.sum_cubes {
-                    let mut vars = c.used_vars_mask();
-                    while let Some(v) = vars.pop_first() {
-                        let bit = VarMask::bit(v);
-                        let p = Cube {
-                            pos: c.pos & !bit,
-                            neg: c.neg & !bit,
-                        };
-                        let pu = p.used_vars_mask();
-                        let mut seen = VarMask::ZERO;
-                        let mut cnt = 0usize;
-                        for cand in &cone.sum_cubes {
-                            if (cand.pos & p.pos) == p.pos && (cand.neg & p.neg) == p.neg {
-                                let ex = cand.used_vars_mask() & !pu;
-                                if ex.count_ones() == 1 && (seen & ex).is_empty() {
-                                    seen |= ex;
-                                    cnt += 1;
-                                }
-                            }
-                        }
-                        best_grp = best_grp.max(cnt);
-                    }
-                }
-                best_grp >= 3 && (cone.sum_cubes.len() - best_grp + 1) <= (max_cubes - 1)
-            } else {
-                false
-            };
+            // Account for self-PT1 and neighbor-PT1 Foldback NAND prefix compression before spilling
+            let (min_d, needed_b) = crate::pack::simulate_foldback_donors(
+                &cone.sum_cubes,
+                local_cap,
+                pt1_donor_supply.min(6),
+            );
+            let fits_with_foldback = min_d <= max_donors && needed_b + 1 + min_d <= 15;
 
             if cone.sum_cubes.len() > max_cubes && !fits_with_foldback {
                 // Keep as many cubes as possible on `mc_idx` (+ its free upstream cascade donors),
@@ -295,7 +369,7 @@ pub fn fit_design(
     }
 
     let n_mcs = db.macrocells.len();
-    let units = pack_design(ir, n_mcs, &guaranteed_gclks, guaranteed_gclr)?;
+    let mut units = pack_design(ir, n_mcs, &guaranteed_gclks, guaranteed_gclr)?;
     let pkg_map = &db.packages[&package];
 
     // Identify bonded pads in this package
@@ -463,186 +537,310 @@ pub fn fit_design(
         }
     }
 
-    // 3. Initial legal placement of all active PackedUnits onto macrocells `0..n_mcs`
-    // Note: macrocells whose pad is used by an INPUT pin CAN still host buried logic / cascade donors!
-    // Macrocells whose pad is used by an OUTPUT pin (or JTAG when enabled) CANNOT drive another output pin.
-    // Wait: a JTAG-reserved macrocell CAN also still be used as a buried macrocell (`program.rst`: "leaving the macrocell buried")!
-    let mut mc_owner: Vec<Option<usize>> = vec![None; n_mcs]; // Some(unit_id) or Some(usize::MAX) for cascade donor
-    let mut unit_mc: Vec<Option<usize>> = vec![None; units.len()];
-
-    // Place locked units + their cascade donors first
-    for u in &units {
-        if let Some(oidx) = u.output_idx {
-            if matches!(u.oe, OeSource::Disabled) && u.primary_reg_idx.is_none() {
-                if !undriven_bidir_pad.contains_key(&u.id) {
-                    // Unconstrained undriven inout: pick any free bonded macrocell pad
-                    let free_pad = db
-                        .macrocells
-                        .iter()
-                        .map(|m| m.pad.clone())
-                        .find(|p| bonded_pads.contains(p) && !pad_used_for_io.contains(p))
-                        .ok_or_else(|| format!("not enough free I/O pins in {package} for '{}'", ir.outputs[oidx].name))?;
-                    pad_used_for_io.insert(free_pad.clone());
-                    undriven_bidir_pad.insert(u.id, free_pad);
-                }
-                continue;
-            }
-        }
-        if let Some(mc_idx) = unit_locked_mc[u.id] {
-            let donors = u.required_cascade_donors();
-            if mc_idx % 8 < donors {
-                return Err(format!(
-                    "unit '{}' locked to MC{} requires {} upstream cascade macrocells, exceeding 8-MC half-block boundary",
-                    u.label,
-                    mc_idx + 1,
-                    donors
-                ));
-            }
-            for d in 0..=donors {
-                let slot = mc_idx - d;
-                if mc_owner[slot].is_some() {
-                    return Err(format!(
-                        "macrocell conflict at MC{} while placing locked unit '{}' and its cascade chain",
-                        slot + 1,
-                        u.label
-                    ));
-                }
-                mc_owner[slot] = Some(if d == 0 { u.id } else { usize::MAX });
-            }
-            unit_mc[u.id] = Some(mc_idx);
-        }
-    }
-
-    // Place unlocked units (widest cascade chains first, outputs onto free bonded non-JTAG pads first)
-    let mut unlocked_ids: Vec<usize> = units
+    // Compute max contiguous upstream cascade slots per locked unit in its 8-MC half-block
+    let locked_mc_set: BTreeSet<usize> = unit_locked_mc.iter().filter_map(|&m| m).collect();
+    let locked_max_donors: Vec<usize> = unit_locked_mc
         .iter()
-        .filter(|u| {
-            unit_mc[u.id].is_none()
-                && !(u.output_idx.is_some()
-                    && matches!(u.oe, OeSource::Disabled)
-                    && u.primary_reg_idx.is_none())
+        .map(|&opt_mc| {
+            let Some(mc_idx) = opt_mc else {
+                return 7;
+            };
+            let half_start = (mc_idx / 8) * 8;
+            let mut max_d = 0usize;
+            let mut cursor = mc_idx;
+            while cursor > half_start {
+                let prev = cursor - 1;
+                if locked_mc_set.contains(&prev) {
+                    break;
+                }
+                max_d += 1;
+                cursor = prev;
+            }
+            max_d
         })
-        .map(|u| u.id)
         .collect();
-    unlocked_ids.sort_by_key(|&uid| {
-        let u = &units[uid];
-        (
-            std::cmp::Reverse(u.output_idx.is_some()),
-            std::cmp::Reverse(u.required_cascade_donors()),
-            std::cmp::Reverse(u.cone.total_pterms()),
-        )
-    });
 
-    let can_place_unit_at = |u: &PackedUnit,
-                             mc_idx: usize,
-                             mc_own: &[Option<usize>],
-                             io_pads: &BTreeSet<String>,
-                             ignore_uid: Option<usize>|
-     -> bool {
-        let donors = u.required_cascade_donors();
-        if mc_idx % 8 < donors {
-            return false;
-        }
-        if u.output_idx.is_some() {
-            let pad = &db.macrocells[mc_idx].pad;
-            if !bonded_pads.contains(pad) || io_pads.contains(pad) {
-                return false;
+    // Helper mapping every `CpldIr` signal ID to its current `SignalSource`
+    let build_sig_sources = |units_ref: &[PackedUnit],
+                             u_mc: &[Option<usize>],
+                             in_pads: &BTreeMap<String, String>,
+                             undriven_map: &BTreeMap<usize, String>|
+     -> Vec<Option<SignalSource>> {
+        let mut map = vec![None; ir.signals.len()];
+        for (in_name, sig_id) in &ir.inputs {
+            if let Some(p) = in_pads.get(in_name) {
+                map[*sig_id] = Some(SignalSource::Pad(p.clone()));
             }
         }
-        for d in 0..=donors {
-            let slot = mc_idx - d;
-            if let Some(occ) = mc_own[slot] {
-                if Some(occ) != ignore_uid {
-                    return false;
+        for u in units_ref {
+            if let Some(oidx) = u.output_idx {
+                if let Some(fb_sig) = ir.outputs[oidx].bidir_feedback_sig {
+                    let pad = if let Some(mc_idx) = u_mc[u.id] {
+                        db.macrocells[mc_idx].pad.clone()
+                    } else {
+                        undriven_map[&u.id].clone()
+                    };
+                    map[fb_sig] = Some(SignalSource::Pad(pad));
+                }
+            }
+            if let Some(fb_sig) = u.fb_signal {
+                if let Some(mc_idx) = u_mc[u.id] {
+                    map[fb_sig] = Some(SignalSource::MacrocellFb(mc_idx));
                 }
             }
         }
-        true
+        map
     };
 
-    for uid in unlocked_ids {
-        let u = &units[uid];
-        let donors = u.required_cascade_donors();
-        let width = donors + 1;
-        let u_mask = u.uim_signal_mask();
+    // 3 & 4. Adaptive Scarcity Placement + SA (retries with max PT1 foldback scavenging if needed)
+    let base_pad_used_for_io = pad_used_for_io.clone();
+    let base_undriven_bidir_pad = undriven_bidir_pad.clone();
+    let base_input_pads = input_pads.clone();
 
-        // Precompute current per-block signal mask for affinity clustering
-        let mut block_sig_masks = vec![VarMask::ZERO; db.blocks.len()];
-        for other in &units {
-            if let Some(m_idx) = unit_mc[other.id] {
-                let b_idx = db.macrocells[m_idx].block_idx;
-                block_sig_masks[b_idx] |= other.uim_signal_mask();
-                if let Some(fb) = other.fb_signal {
-                    block_sig_masks[b_idx].set(fb, true);
+    let mut final_unit_mc: Vec<Option<usize>> = vec![None; units.len()];
+    let mut final_input_pads: BTreeMap<String, String> = BTreeMap::new();
+    let mut final_undriven_bidir_pad: BTreeMap<usize, String> = BTreeMap::new();
+    let mut placed_ok = false;
+
+    for force_max_scarcity in [false, true] {
+        pad_used_for_io = base_pad_used_for_io.clone();
+        undriven_bidir_pad = base_undriven_bidir_pad.clone();
+        input_pads = base_input_pads.clone();
+        crate::pack::plan_neighbor_foldbacks(
+            &mut units,
+            &unit_locked_mc,
+            &locked_max_donors,
+            n_mcs,
+            force_max_scarcity,
+            options.optimize_speed,
+        );
+
+        let mut mc_owner: Vec<Option<usize>> = vec![None; n_mcs]; // Some(unit_id) or Some(usize::MAX) for cascade donor
+        let mut unit_mc: Vec<Option<usize>> = vec![None; units.len()];
+        let mut block_free_mcs = vec![16usize; db.blocks.len()];
+        let mut block_flb_demand = vec![0usize; db.blocks.len()];
+        let mut block_flb_supply = vec![0usize; db.blocks.len()];
+        let mut init_err: Option<String> = None;
+
+        // Place locked units + their cascade donors first
+        for u in &units {
+            if let Some(oidx) = u.output_idx {
+                if matches!(u.oe, OeSource::Disabled) && u.primary_reg_idx.is_none() {
+                    if !undriven_bidir_pad.contains_key(&u.id) {
+                        // Unconstrained undriven inout: pick any free bonded macrocell pad
+                        let Some(free_pad) = db
+                            .macrocells
+                            .iter()
+                            .map(|m| m.pad.clone())
+                            .find(|p| bonded_pads.contains(p) && !pad_used_for_io.contains(p))
+                        else {
+                            init_err = Some(format!(
+                                "not enough free I/O pins in {package} for '{}'",
+                                ir.outputs[oidx].name
+                            ));
+                            break;
+                        };
+                        pad_used_for_io.insert(free_pad.clone());
+                        undriven_bidir_pad.insert(u.id, free_pad);
+                    }
+                    continue;
+                }
+            }
+            if let Some(mc_idx) = unit_locked_mc[u.id] {
+                let donors = u.required_cascade_donors();
+                if mc_idx % 8 < donors {
+                    init_err = Some(format!(
+                        "unit '{}' locked to MC{} requires {} upstream cascade macrocells, exceeding 8-MC half-block boundary",
+                        u.label,
+                        mc_idx + 1,
+                        donors
+                    ));
+                    break;
+                }
+                for d in 0..=donors {
+                    let slot = mc_idx - d;
+                    if mc_owner[slot].is_some() {
+                        init_err = Some(format!(
+                            "macrocell conflict at MC{} while placing locked unit '{}' and its cascade chain",
+                            slot + 1,
+                            u.label
+                        ));
+                        break;
+                    }
+                    mc_owner[slot] = Some(if d == 0 { u.id } else { usize::MAX });
+                }
+                if init_err.is_some() {
+                    break;
+                }
+                unit_mc[u.id] = Some(mc_idx);
+                let b_idx = db.macrocells[mc_idx].block_idx;
+                block_free_mcs[b_idx] = block_free_mcs[b_idx].saturating_sub(donors + 1);
+                block_flb_demand[b_idx] += u.borrowed_flbs;
+                if u.can_donate_pt1() {
+                    block_flb_supply[b_idx] += 1;
                 }
             }
         }
-
-        // Compute contiguous free run length and boundary distance inside each 8-MC half-block
-        let half_block_fit = |mc_idx: usize| -> (usize, usize) {
-            let h_start = (mc_idx / 8) * 8;
-            let h_end = h_start + 8;
-            let mut lo = mc_idx - donors;
-            while lo > h_start && mc_owner[lo - 1].is_none() {
-                lo -= 1;
+        if let Some(e) = init_err {
+            if !force_max_scarcity {
+                continue;
             }
-            let mut hi = mc_idx;
-            while hi + 1 < h_end && mc_owner[hi + 1].is_none() {
-                hi += 1;
-            }
-            let run_len = hi - lo + 1;
-            // Distance from either end of the free run (`0` = flush against wall, avoids splitting free spans!)
-            let gap_left = (mc_idx - donors) - lo;
-            let gap_right = hi - mc_idx;
-            (run_len, gap_left.min(gap_right))
-        };
+            return Err(e);
+        }
 
-        let mut candidate_mcs: Vec<usize> = (0..n_mcs)
-            .filter(|&mc_idx| can_place_unit_at(u, mc_idx, &mc_owner, &pad_used_for_io, None))
+        // Place unlocked units (widest cascade chains first, outputs onto free bonded non-JTAG pads first)
+        let mut unlocked_ids: Vec<usize> = units
+            .iter()
+            .filter(|u| {
+                unit_mc[u.id].is_none()
+                    && !(u.output_idx.is_some()
+                        && matches!(u.oe, OeSource::Disabled)
+                        && u.primary_reg_idx.is_none())
+            })
+            .map(|u| u.id)
             .collect();
-        candidate_mcs.sort_by_key(|&mc_idx| {
-            let pad = &db.macrocells[mc_idx].pad;
-            // For buried units: prefer unbonded MCs (0), then JTAG-reserved MCs (1, already unavailable for user I/O),
-            // then regular bonded MCs (2) so user pins remain free for unconstrained inputs!
-            let pad_tier = if u.output_idx.is_none() {
-                if !bonded_pads.contains(pad) {
-                    0usize
-                } else if options.jtag_enabled && db.is_jtag_pad(pad) {
-                    1usize
-                } else {
-                    2usize
-                }
-            } else {
-                0usize
-            };
-            let (run_len, wall_gap) = half_block_fit(mc_idx);
-            let b_idx = db.macrocells[mc_idx].block_idx;
-            let shared = (block_sig_masks[b_idx] & u_mask).count_ones() as usize;
+        unlocked_ids.sort_by_key(|&uid| {
+            let u = &units[uid];
             (
-                wall_gap > 0, // strongly avoid splitting contiguous free spans in the middle!
-                pad_tier,
-                run_len.saturating_sub(width), // best-fit contiguous half-block bin packing
-                std::cmp::Reverse(shared),     // signal locality with block
-                mc_idx,
+                std::cmp::Reverse(u.output_idx.is_some()),
+                std::cmp::Reverse(u.required_cascade_donors()),
+                std::cmp::Reverse(u.borrowed_flbs),
+                std::cmp::Reverse(u.cone.total_pterms()),
             )
         });
 
-        let Some(mc_idx) = candidate_mcs.into_iter().next() else {
-            return Err(format!(
-                "design does not fit in {:?} ({package}): could not place '{}' (needs {} + 1 macrocells)",
-                db.family,
-                u.label,
-                u.required_cascade_donors()
-            ));
+        let can_place_unit_at = |u: &PackedUnit,
+                                 mc_idx: usize,
+                                 mc_own: &[Option<usize>],
+                                 io_pads: &BTreeSet<String>,
+                                 ignore_uid: Option<usize>|
+         -> bool {
+            let donors = u.required_cascade_donors();
+            if mc_idx % 8 < donors {
+                return false;
+            }
+            if u.output_idx.is_some() {
+                let pad = &db.macrocells[mc_idx].pad;
+                if !bonded_pads.contains(pad) || io_pads.contains(pad) {
+                    return false;
+                }
+            }
+            for d in 0..=donors {
+                let slot = mc_idx - d;
+                if let Some(occ) = mc_own[slot] {
+                    if Some(occ) != ignore_uid {
+                        return false;
+                    }
+                }
+            }
+            true
         };
-        if u.output_idx.is_some() {
-            pad_used_for_io.insert(db.macrocells[mc_idx].pad.clone());
+
+        let mut place_err: Option<String> = None;
+        for uid in unlocked_ids {
+            let u = &units[uid];
+            let donors = u.required_cascade_donors();
+            let width = donors + 1;
+            let u_mask = u.uim_signal_mask();
+
+            // Precompute current per-block signal mask for affinity clustering
+            let mut block_sig_masks = vec![VarMask::ZERO; db.blocks.len()];
+            for other in &units {
+                if let Some(m_idx) = unit_mc[other.id] {
+                    let b_idx = db.macrocells[m_idx].block_idx;
+                    block_sig_masks[b_idx] |= other.uim_signal_mask();
+                    if let Some(fb) = other.fb_signal {
+                        block_sig_masks[b_idx].set(fb, true);
+                    }
+                }
+            }
+
+            // Compute contiguous free run length and boundary distance inside each 8-MC half-block
+            let half_block_fit = |mc_idx: usize| -> (usize, usize) {
+                let h_start = (mc_idx / 8) * 8;
+                let h_end = h_start + 8;
+                let mut lo = mc_idx - donors;
+                while lo > h_start && mc_owner[lo - 1].is_none() {
+                    lo -= 1;
+                }
+                let mut hi = mc_idx;
+                while hi + 1 < h_end && mc_owner[hi + 1].is_none() {
+                    hi += 1;
+                }
+                let run_len = hi - lo + 1;
+                // Distance from either end of the free run (`0` = flush against wall, avoids splitting free spans!)
+                let gap_left = (mc_idx - donors) - lo;
+                let gap_right = hi - mc_idx;
+                (run_len, gap_left.min(gap_right))
+            };
+
+            let mut candidate_mcs: Vec<usize> = (0..n_mcs)
+                .filter(|&mc_idx| can_place_unit_at(u, mc_idx, &mc_owner, &pad_used_for_io, None))
+                .collect();
+            candidate_mcs.sort_by_key(|&mc_idx| {
+                let pad = &db.macrocells[mc_idx].pad;
+                // For buried units: prefer unbonded MCs (0), then JTAG-reserved MCs (1, already unavailable for user I/O),
+                // then regular bonded MCs (2) so user pins remain free for unconstrained inputs!
+                let pad_tier = if u.output_idx.is_none() {
+                    if !bonded_pads.contains(pad) {
+                        0usize
+                    } else if options.jtag_enabled && db.is_jtag_pad(pad) {
+                        1usize
+                    } else {
+                        2usize
+                    }
+                } else {
+                    0usize
+                };
+                let (run_len, wall_gap) = half_block_fit(mc_idx);
+                let b_idx = db.macrocells[mc_idx].block_idx;
+                let rem_free = block_free_mcs[b_idx].saturating_sub(width);
+                let new_dem = block_flb_demand[b_idx] + u.borrowed_flbs;
+                let new_sup = block_flb_supply[b_idx] + usize::from(u.can_donate_pt1());
+                let flb_crowded = rem_free < new_dem.saturating_sub(new_sup);
+                let fills_flb_need =
+                    u.can_donate_pt1() && block_flb_demand[b_idx] > block_flb_supply[b_idx];
+                let shared = (block_sig_masks[b_idx] & u_mask).count_ones() as usize;
+                (
+                    flb_crowded,
+                    !fills_flb_need,
+                    wall_gap > 0, // strongly avoid splitting contiguous free spans in the middle!
+                    pad_tier,
+                    run_len.saturating_sub(width), // best-fit contiguous half-block bin packing
+                    std::cmp::Reverse(shared),     // signal locality with block
+                    mc_idx,
+                )
+            });
+
+            let Some(mc_idx) = candidate_mcs.into_iter().next() else {
+                place_err = Some(format!(
+                    "design does not fit in {:?} ({package}): could not place '{}' (needs {} + 1 macrocells)",
+                    db.family,
+                    u.label,
+                    u.required_cascade_donors()
+                ));
+                break;
+            };
+            if u.output_idx.is_some() {
+                pad_used_for_io.insert(db.macrocells[mc_idx].pad.clone());
+            }
+            for d in 0..=donors {
+                mc_owner[mc_idx - d] = Some(uid);
+            }
+            unit_mc[uid] = Some(mc_idx);
+            let b_idx = db.macrocells[mc_idx].block_idx;
+            block_free_mcs[b_idx] = block_free_mcs[b_idx].saturating_sub(width);
+            block_flb_demand[b_idx] += u.borrowed_flbs;
+            if u.can_donate_pt1() {
+                block_flb_supply[b_idx] += 1;
+            }
         }
-        for d in 0..=donors {
-            mc_owner[mc_idx - d] = Some(uid);
+        if let Some(e) = place_err {
+            if !force_max_scarcity {
+                continue;
+            }
+            return Err(e);
         }
-        unit_mc[uid] = Some(mc_idx);
-    }
 
     // Identify global-candidate unconstrained input signal roles (clock -> C1/C2/CLK3, clear -> R, OE -> E1)
     let mut clk_input_sigs = BTreeSet::new();
@@ -731,43 +929,15 @@ pub fn fit_design(
         input_pads.insert(in_name, chosen);
     }
 
-    // Helper mapping every `CpldIr` signal ID to its current `SignalSource`
-    let build_sig_sources = |u_mc: &[Option<usize>],
-                             in_pads: &BTreeMap<String, String>|
-     -> Vec<Option<SignalSource>> {
-        let mut map = vec![None; ir.signals.len()];
-        for (in_name, sig_id) in &ir.inputs {
-            if let Some(p) = in_pads.get(in_name) {
-                map[*sig_id] = Some(SignalSource::Pad(p.clone()));
-            }
-        }
-        for u in &units {
-            if let Some(oidx) = u.output_idx {
-                if let Some(fb_sig) = ir.outputs[oidx].bidir_feedback_sig {
-                    let pad = if let Some(mc_idx) = u_mc[u.id] {
-                        db.macrocells[mc_idx].pad.clone()
-                    } else {
-                        undriven_bidir_pad[&u.id].clone()
-                    };
-                    map[fb_sig] = Some(SignalSource::Pad(pad));
-                }
-            }
-            if let Some(fb_sig) = u.fb_signal {
-                if let Some(mc_idx) = u_mc[u.id] {
-                    map[fb_sig] = Some(SignalSource::MacrocellFb(mc_idx));
-                }
-            }
-        }
-        map
-    };
-
     // Evaluate placement QoR: `(unrouted_uim_signals, active_blocks * 16 + total_uim_switches * 2 + cross_block_fb)`
     let evaluate_placement = |u_mc: &[Option<usize>],
                               in_pads: &BTreeMap<String, String>|
      -> (usize, usize, Vec<Result<BTreeMap<usize, SignalSource>, Vec<SignalSource>>>) {
-        let sig_srcs = build_sig_sources(u_mc, in_pads);
+        let sig_srcs = build_sig_sources(&units, u_mc, in_pads, &undriven_bidir_pad);
         let mut block_req: Vec<BTreeSet<SignalSource>> = vec![BTreeSet::new(); db.blocks.len()];
         let mut block_active = vec![false; db.blocks.len()];
+        let mut blk_flb_dem = vec![0usize; db.blocks.len()];
+        let mut blk_flb_sup = vec![0usize; db.blocks.len()];
         let mut cross_block_fb = 0usize;
         for u in &units {
             let Some(mc_idx) = u_mc[u.id] else {
@@ -775,6 +945,10 @@ pub fn fit_design(
             };
             let b_idx = db.macrocells[mc_idx].block_idx;
             block_active[b_idx] = true;
+            blk_flb_dem[b_idx] += u.borrowed_flbs;
+            if u.can_donate_pt1() {
+                blk_flb_sup[b_idx] += 1;
+            }
             let mut m = u.uim_signal_mask();
             while let Some(s) = m.pop_first() {
                 if let Some(ref src) = sig_srcs[s] {
@@ -789,6 +963,11 @@ pub fn fit_design(
         }
         let active_blocks = block_active.into_iter().filter(|&a| a).count();
         let mut unrouted = 0usize;
+        for b_idx in 0..db.blocks.len() {
+            if blk_flb_dem[b_idx] > blk_flb_sup[b_idx] {
+                unrouted += (blk_flb_dem[b_idx] - blk_flb_sup[b_idx]) * 4;
+            }
+        }
         let mut uim_used = 0usize;
         let mut results = Vec::with_capacity(db.blocks.len());
         for (b_idx, req_set) in block_req.into_iter().enumerate() {
@@ -1102,12 +1281,29 @@ pub fn fit_design(
         }
     }
 
-    unit_mc = best_unit_mc;
-    input_pads = best_input_pads;
-    let _ = best_pad_used_for_io;
+        final_unit_mc = best_unit_mc;
+        final_input_pads = best_input_pads;
+        final_undriven_bidir_pad = undriven_bidir_pad.clone();
+        let _ = best_pad_used_for_io;
+        if best_unrouted == 0 {
+            placed_ok = true;
+            break;
+        }
+    }
+
+    if !placed_ok {
+        return Err(format!(
+            "design does not fit in {:?} ({package}): could not satisfy UIM routing and neighbor PT1 foldback constraints",
+            db.family
+        ));
+    }
+
+    let unit_mc = final_unit_mc;
+    let input_pads = final_input_pads;
+    let undriven_bidir_pad = final_undriven_bidir_pad;
 
     // 5. Final Global Net Promotion (GCLK1..3, GCLR, GOE1..6) based on actual placed sources
-    let sig_sources = build_sig_sources(&unit_mc, &input_pads);
+    let sig_sources = build_sig_sources(&units, &unit_mc, &input_pads, &undriven_bidir_pad);
 
     // GCLR: available if source is `Pad("R")`
     let mut gclr_active: Option<(usize, bool)> = None;
@@ -1417,68 +1613,6 @@ pub fn fit_design(
         }
     }
 
-    // Helper: try to factor groups of `>= 3` cubes of form `Prefix & l_1 | ... | Prefix & l_k`
-    // into `Prefix & (!(!l_1 & ... & !l_k))` using an intra-block Foldback NAND (`PT1 -> MC.FLB`).
-    #[derive(Clone, Copy)]
-    struct EncCube {
-        cube: Cube,
-        flb_mask: u16,
-    }
-
-    fn find_best_foldback_group(cubes: &[EncCube]) -> Option<(Vec<usize>, Cube, Cube, u16)> {
-        let mut best: Option<(Vec<usize>, Cube, Cube, u16)> = None;
-        for ec in cubes {
-            let mut vars = ec.cube.used_vars_mask();
-            while let Some(v) = vars.pop_first() {
-                let bit = VarMask::bit(v);
-                let prefix = Cube {
-                    pos: ec.cube.pos & !bit,
-                    neg: ec.cube.neg & !bit,
-                };
-                let flb_m = ec.flb_mask;
-                let p_used = prefix.used_vars_mask();
-
-                let mut group_indices = Vec::new();
-                let mut neg_lits_cube = Cube::tautology();
-                let mut seen_vars = VarMask::ZERO;
-
-                for (j, cand) in cubes.iter().enumerate() {
-                    if cand.flb_mask != flb_m {
-                        continue;
-                    }
-                    if (cand.cube.pos & prefix.pos) != prefix.pos
-                        || (cand.cube.neg & prefix.neg) != prefix.neg
-                    {
-                        continue;
-                    }
-                    let extra = cand.cube.used_vars_mask() & !p_used;
-                    if extra.count_ones() != 1 || !(seen_vars & extra).is_empty() {
-                        continue;
-                    }
-                    let ev = extra.first_var().unwrap();
-                    let pol = !(cand.cube.pos & extra).is_empty();
-                    seen_vars |= extra;
-                    neg_lits_cube = neg_lits_cube.with_lit(ev, !pol);
-                    group_indices.push(j);
-                }
-
-                if group_indices.len() >= 3 && !neg_lits_cube.is_contradiction() {
-                    if best
-                        .as_ref()
-                        .map(|b| group_indices.len() > b.0.len())
-                        .unwrap_or(true)
-                    {
-                        best = Some((group_indices, prefix, neg_lits_cube, flb_m));
-                    }
-                }
-            }
-            if best.as_ref().map(|b| b.0.len() >= 6).unwrap_or(false) {
-                break;
-            }
-        }
-        best
-    }
-
     // Product term encoder helper (supports both UIM literals and intra-block Foldback NAND columns)
     let encode_pt_ext = |f_buf: &mut [u8],
                          mc_idx: usize,
@@ -1540,6 +1674,54 @@ pub fn fit_design(
             .map_err(|e| format!("MC{} {opt_name}: {e}", mc_idx + 1))
     };
 
+    // Sub-pass 6a: Pre-allocate borrowed neighbor PT1 Foldback NAND slots per Logic Block
+    let mut avail_hosts: Vec<Vec<usize>> = vec![Vec::new(); db.blocks.len()];
+    for h in &units {
+        if h.can_donate_pt1() {
+            if let Some(h_mc) = unit_mc[h.id] {
+                avail_hosts[db.macrocells[h_mc].block_idx].push(h_mc);
+            }
+        }
+    }
+    let mut borrowed_pt1_on_mc: Vec<Option<Cube>> = vec![None; n_mcs];
+    let mut pre_enc_sum: Vec<Vec<EncCube>> = vec![Vec::new(); units.len()];
+    for u in &units {
+        let Some(mc_idx) = unit_mc[u.id] else {
+            continue;
+        };
+        let b_idx = db.macrocells[mc_idx].block_idx;
+        let mut enc_sum: Vec<EncCube> = u
+            .cone
+            .sum_cubes
+            .iter()
+            .map(|&cube| EncCube { cube, flb_mask: 0 })
+            .collect();
+        for _ in 0..u.borrowed_flbs {
+            let Some((grp, prefix, flb_c, prev_flb)) = find_best_foldback_group(&enc_sum, 2) else {
+                break;
+            };
+            let Some(host_mc) = avail_hosts[b_idx].pop() else {
+                return Err(format!(
+                    "insufficient PT1 foldback donors in Block {}",
+                    db.blocks[b_idx].name
+                ));
+            };
+            borrowed_pt1_on_mc[host_mc] = Some(flb_c);
+            let mut next_sum = Vec::with_capacity(enc_sum.len() - grp.len() + 1);
+            for (idx, item) in enc_sum.into_iter().enumerate() {
+                if !grp.contains(&idx) {
+                    next_sum.push(item);
+                }
+            }
+            next_sum.push(EncCube {
+                cube: prefix,
+                flb_mask: prev_flb | (1u16 << db.macrocells[host_mc].local_idx),
+            });
+            enc_sum = next_sum;
+        }
+        pre_enc_sum[u.id] = enc_sum;
+    }
+
     let mut used_macrocells = 0usize;
     let mut used_product_terms = 0usize;
     let mut used_foldbacks = 0usize;
@@ -1584,8 +1766,16 @@ pub fn fit_design(
         let mut pt_assigned: [Option<Cube>; 5] = [None; 5];
         let mut pt_is_sum = [true; 5];
 
-        // PT1: always sum (foldback reserved for future expansion)
-        set_mc_opt(&mut fuses, mc_idx, "pt1_mux", "sum")?;
+        // PT1: borrowed neighbor Foldback NAND if scheduled on this macrocell, otherwise sum (self-FLB checked below)
+        if let Some(b_flb) = borrowed_pt1_on_mc[mc_idx] {
+            pt_is_sum[0] = false;
+            pt_assigned[0] = Some(b_flb);
+            set_mc_opt(&mut fuses, mc_idx, "pt1_mux", "flb")?;
+            used_foldbacks += 1;
+            block_foldbacks[b_idx] += 1;
+        } else {
+            set_mc_opt(&mut fuses, mc_idx, "pt1_mux", "sum")?;
+        }
 
         // PT2: hardware XOR, co-packed PT2 fast D-FF, or sum
         if let Some(ref co) = u.copacked_reg {
@@ -1827,20 +2017,16 @@ pub fn fit_design(
             if options.low_power { "on" } else { "off" },
         )?;
 
-        // Distribute `u.cone.sum_cubes` (with self-PT1 Foldback NAND compression when >= 4 cubes share a common prefix!)
+        // Distribute `pre_enc_sum` (with self-PT1 Foldback NAND compression when >= 3 cubes share a common prefix!)
         let mut enc_sum: Vec<EncCube> = if uses_fast_pad {
             Vec::new()
         } else {
-            u.cone
-                .sum_cubes
-                .iter()
-                .map(|&cube| EncCube { cube, flb_mask: 0 })
-                .collect()
+            pre_enc_sum[u.id].clone()
         };
 
         let avail_sum_slots = pt_is_sum.iter().filter(|&&b| b).count();
-        if enc_sum.len() > avail_sum_slots && pt_is_sum[0] {
-            if let Some((grp, prefix, flb_pt1_cube, prev_flb)) = find_best_foldback_group(&enc_sum) {
+        if !u.prefer_cascade_over_foldback && enc_sum.len() > avail_sum_slots && pt_is_sum[0] {
+            if let Some((grp, prefix, flb_pt1_cube, prev_flb)) = find_best_foldback_group(&enc_sum, 3) {
                 // Only use self-PT1 foldback if saving `grp.len() - 1` cubes reduces PT/cascade cost more than losing PT1 (`1` slot)
                 if grp.len() >= 3 {
                     pt_is_sum[0] = false;
@@ -1903,8 +2089,8 @@ pub fn fit_design(
 
                 // Cascade donor can ALSO simultaneously donate PT1 as a Foldback NAND (`pt1_mux = flb, xor_invert = on`)!
                 let mut donor_pt1_flb: Option<Cube> = None;
-                if remaining_cubes.len() > 5 {
-                    if let Some((grp, prefix, flb_c, prev_flb)) = find_best_foldback_group(&remaining_cubes) {
+                if !u.prefer_cascade_over_foldback && remaining_cubes.len() > 5 {
+                    if let Some((grp, prefix, flb_c, prev_flb)) = find_best_foldback_group(&remaining_cubes, 3) {
                         if grp.len() >= 3 {
                             donor_pt1_flb = Some(flb_c);
                             used_foldbacks += 1;
@@ -2026,7 +2212,93 @@ pub fn fit_design(
         })
         .collect();
 
-    let max_comb_levels = 1 + usize::from(!ir.nodes.is_empty());
+    // Compute exact topological combinational logic depth across intermediate IrNodes
+    let node_by_sig: BTreeMap<usize, usize> = ir
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.signal, idx))
+        .collect();
+    fn eval_sig_depth(
+        sig: usize,
+        node_by_sig: &BTreeMap<usize, usize>,
+        nodes: &[IrNode],
+        memo: &mut BTreeMap<usize, usize>,
+        visiting: &mut BTreeSet<usize>,
+    ) -> usize {
+        if let Some(&d) = memo.get(&sig) {
+            return d;
+        }
+        let Some(&n_idx) = node_by_sig.get(&sig) else {
+            return 0;
+        };
+        if !visiting.insert(sig) {
+            return 1;
+        }
+        let mut max_in = 0usize;
+        let mut m = nodes[n_idx].expr.used_vars_mask();
+        while let Some(v) = m.pop_first() {
+            max_in = max_in.max(eval_sig_depth(v, node_by_sig, nodes, memo, visiting));
+        }
+        visiting.remove(&sig);
+        let d = 1 + max_in;
+        memo.insert(sig, d);
+        d
+    }
+    let mut depth_memo = BTreeMap::new();
+    let mut depth_visit = BTreeSet::new();
+    let merged_out_sigs: BTreeSet<usize> = units
+        .iter()
+        .filter(|u| u.output_idx.is_some())
+        .filter_map(|u| u.fb_signal)
+        .collect();
+    let mut max_comb_levels = 1usize;
+    for reg in &ir.registers {
+        let mut m = reg.data.used_vars_mask();
+        if let Some(ref ce) = reg.ce {
+            m |= ce.used_vars_mask();
+        }
+        let mut max_in = 0usize;
+        while let Some(v) = m.pop_first() {
+            max_in = max_in.max(eval_sig_depth(
+                v,
+                &node_by_sig,
+                &ir.nodes,
+                &mut depth_memo,
+                &mut depth_visit,
+            ));
+        }
+        max_comb_levels = max_comb_levels.max(1 + max_in);
+    }
+    for out in &ir.outputs {
+        if out.direct_reg.is_some() || out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false) {
+            continue;
+        }
+        if out.data.cubes.len() == 1
+            && out.data.cubes[0].literal_count() == 1
+            && out.data.cubes[0].neg.is_empty()
+        {
+            let s = out.data.cubes[0].pos.first_var().unwrap();
+            if merged_out_sigs.contains(&s) {
+                let d = eval_sig_depth(s, &node_by_sig, &ir.nodes, &mut depth_memo, &mut depth_visit)
+                    .max(1);
+                max_comb_levels = max_comb_levels.max(d);
+                continue;
+            }
+        }
+        let mut m = out.data.used_vars_mask();
+        let mut max_in = 0usize;
+        while let Some(v) = m.pop_first() {
+            max_in = max_in.max(eval_sig_depth(
+                v,
+                &node_by_sig,
+                &ir.nodes,
+                &mut depth_memo,
+                &mut depth_visit,
+            ));
+        }
+        max_comb_levels = max_comb_levels.max(1 + max_in);
+    }
     let has_comb_paths = ir.outputs.iter().any(|o| o.direct_reg.is_none());
 
     let fit_res = FitResult {

@@ -1111,15 +1111,29 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
     let split_oversized_sop =
         |sop: &mut Sop, alloc: &mut dyn FnMut(&Sop, &str) -> Result<Sop, String>|
          -> Result<(), String> {
-            while sop.cubes.len() > MAX_SOP_CUBES {
-                let split_at = 20.min(sop.cubes.len() - 1);
-                let group_cubes = sop.cubes[..split_at].to_vec();
-                let mut rem_cubes = sop.cubes[split_at..].to_vec();
+            if sop.cubes.len() <= MAX_SOP_CUBES {
+                return Ok(());
+            }
+            let neg = minimize_sop(&complement_sop(sop));
+            if neg.cubes.len() <= MAX_SOP_CUBES {
+                return Ok(());
+            }
+            let invert_back = neg.cubes.len() < sop.cubes.len();
+            let mut work = if invert_back { neg } else { sop.clone() };
+            while work.cubes.len() > MAX_SOP_CUBES {
+                let split_at = 20.min(work.cubes.len() - 1);
+                let group_cubes = work.cubes[..split_at].to_vec();
+                let mut rem_cubes = work.cubes[split_at..].to_vec();
                 let group_sop = minimize_sop(&Sop { cubes: group_cubes });
                 let h_sop = alloc(&group_sop, "wide_cas")?;
                 rem_cubes.push(h_sop.cubes[0]);
-                *sop = minimize_sop(&Sop { cubes: rem_cubes });
+                work = minimize_sop(&Sop { cubes: rem_cubes });
             }
+            *sop = if invert_back {
+                minimize_sop(&complement_sop(&work))
+            } else {
+                work
+            };
             Ok(())
         };
 
@@ -1196,6 +1210,544 @@ pub fn optimize_ir(ir: &mut CpldIr) -> Result<(), String> {
         if let Some(ref mut oe) = out.oe {
             factor_wide_cubes(oe, &mut wide_helper_sigs, &mut wide_prefixes, &mut alloc)?;
         }
+    }
+
+    Ok(())
+}
+
+/// Speed-optimization pass: iteratively flattens multi-level intermediate `CombNode`s along the
+/// deepest critical paths into single-level SOPs (implemented with fast parallel cascades instead
+/// of extra buried `t_lad + t_rd` macrocell hops) while keeping estimated macrocell usage within
+/// `target_max_mcs` and respecting `locked_out_cube_caps`.
+pub fn flatten_critical_paths_for_speed(
+    ir: &mut CpldIr,
+    target_max_mcs: usize,
+    locked_out_cube_caps: &BTreeMap<usize, usize>,
+) -> Result<(), String> {
+    const MAX_SPEED_SUM_CUBES: usize = 25;
+    const MAX_SPEED_VARS: usize = 22;
+    const MAX_SPEED_CUBE_LITS: usize = 16;
+
+    let comb_mc_cost_no_flb = |sop: &Sop, base_slots: usize| -> (usize, usize) {
+        let real = synthesize_comb_cone(sop);
+        let slots = base_slots.saturating_sub(usize::from(real.xor_pt2_cube.is_some()));
+        let n = real.sum_cubes.len();
+        let mcs = if n <= slots {
+            1
+        } else {
+            1 + (n - slots).div_ceil(5)
+        };
+        (mcs, n)
+    };
+
+    let reg_mc_cost_no_flb =
+        |reg: &crate::ir::IrRegister, d_sop: &Sop, ce_opt: &Option<Sop>| -> (usize, usize) {
+            let (eff_d, has_pt_ce) = match ce_opt {
+                None => (d_sop.clone(), false),
+                Some(ce_s) if ce_s.cubes.len() <= 1 => (d_sop.clone(), true),
+                Some(ce_s) => {
+                    let folded = match reg.kind {
+                        StorageKind::Tff => minimize_sop(&and_sop(ce_s, d_sop)),
+                        StorageKind::Dff | StorageKind::Latch => {
+                            let q = Sop::var(reg.signal, true);
+                            let nce = complement_sop(ce_s);
+                            minimize_sop(&or_sop(&and_sop(ce_s, d_sop), &and_sop(&nce, &q)))
+                        }
+                    };
+                    (folded, false)
+                }
+            };
+            let real = synthesize_reg_cone(reg.kind, reg.signal, &eff_d);
+            let mut slots = 5usize;
+            if real.xor_pt2_cube.is_some() {
+                slots = slots.saturating_sub(1);
+            }
+            if has_pt_ce
+                || reg
+                    .clk
+                    .cubes
+                    .first()
+                    .map(|c| c.literal_count() > 1)
+                    .unwrap_or(false)
+            {
+                slots = slots.saturating_sub(1);
+            }
+            if reg.ap.is_some() {
+                slots = slots.saturating_sub(1);
+            }
+            let n = real.sum_cubes.len();
+            let mcs = if n <= slots {
+                1
+            } else {
+                1 + (n - slots).div_ceil(5)
+            };
+            (mcs, n)
+        };
+
+    let estimate_mcs = |cur_ir: &CpldIr| -> usize {
+        let mut node_by_sig = BTreeMap::new();
+        for (idx, n) in cur_ir.nodes.iter().enumerate() {
+            node_by_sig.insert(n.signal, idx);
+        }
+        let mut claimed_nodes = VarMask::ZERO;
+        let mut total = 0usize;
+        for out in &cur_ir.outputs {
+            if out.direct_reg.is_some() || out.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false) {
+                continue;
+            }
+            let base_slots = if out.oe.is_some() { 4 } else { 5 };
+            if out.data.cubes.len() == 1
+                && out.data.cubes[0].literal_count() == 1
+                && out.data.cubes[0].neg.is_empty()
+            {
+                let sig = out.data.cubes[0].pos.first_var().unwrap();
+                if let Some(&n_idx) = node_by_sig.get(&sig) {
+                    if !claimed_nodes.contains(sig) {
+                        claimed_nodes.set(sig, true);
+                        total += comb_mc_cost_no_flb(&cur_ir.nodes[n_idx].expr, base_slots).0;
+                        continue;
+                    }
+                }
+            }
+            total += comb_mc_cost_no_flb(&out.data, base_slots).0;
+        }
+        for n in &cur_ir.nodes {
+            if !claimed_nodes.contains(n.signal) {
+                total += comb_mc_cost_no_flb(&n.expr, 5).0;
+            }
+        }
+        for r in &cur_ir.registers {
+            total += reg_mc_cost_no_flb(r, &r.data, &r.ce).0;
+        }
+        total
+    };
+
+    loop {
+        // Sweep dead intermediate nodes first
+        let mut live_mask = VarMask::ZERO;
+        for n in &ir.nodes {
+            live_mask |= n.expr.used_vars_mask();
+        }
+        for r in &ir.registers {
+            live_mask |= r.data.used_vars_mask() | r.clk.used_vars_mask();
+            if let Some(ref ce) = r.ce {
+                live_mask |= ce.used_vars_mask();
+            }
+            if let Some(ref ar) = r.ar {
+                live_mask |= ar.used_vars_mask();
+            }
+            if let Some(ref ap) = r.ap {
+                live_mask |= ap.used_vars_mask();
+            }
+        }
+        for o in &ir.outputs {
+            live_mask |= o.data.used_vars_mask();
+            if let Some(ref oe) = o.oe {
+                live_mask |= oe.used_vars_mask();
+            }
+        }
+        ir.nodes.retain(|n| live_mask.contains(n.signal));
+        if ir.nodes.is_empty() {
+            break;
+        }
+
+        let cur_mcs = estimate_mcs(ir);
+        let n_nodes = ir.nodes.len();
+        let mut node_by_sig = BTreeMap::new();
+        for (idx, n) in ir.nodes.iter().enumerate() {
+            node_by_sig.insert(n.signal, idx);
+        }
+
+        // Compute arrival depth (>= 1) for each IrNode
+        fn calc_arrival(
+            idx: usize,
+            nodes: &[IrNode],
+            node_by_sig: &BTreeMap<usize, usize>,
+            memo: &mut [Option<usize>],
+            visiting: &mut [bool],
+        ) -> usize {
+            if let Some(d) = memo[idx] {
+                return d;
+            }
+            if visiting[idx] {
+                return 1;
+            }
+            visiting[idx] = true;
+            let mut max_in = 0usize;
+            let mut m = nodes[idx].expr.used_vars_mask();
+            while let Some(v) = m.pop_first() {
+                if let Some(&src_idx) = node_by_sig.get(&v) {
+                    max_in = max_in.max(calc_arrival(src_idx, nodes, node_by_sig, memo, visiting));
+                }
+            }
+            visiting[idx] = false;
+            let d = 1 + max_in;
+            memo[idx] = Some(d);
+            d
+        }
+
+        let mut arr_memo = vec![None; n_nodes];
+        let mut arr_visit = vec![false; n_nodes];
+        let arrival_depth: Vec<usize> = (0..n_nodes)
+            .map(|i| calc_arrival(i, &ir.nodes, &node_by_sig, &mut arr_memo, &mut arr_visit))
+            .collect();
+
+        // Track output-merge eligibility and direct consumer counts per IrNode
+        let mut out_merge_count = vec![0usize; n_nodes];
+        let mut other_ref_count = vec![0usize; n_nodes];
+        let mut direct_sink = vec![false; n_nodes];
+        for (j, other) in ir.nodes.iter().enumerate() {
+            let mut m = other.expr.used_vars_mask();
+            while let Some(v) = m.pop_first() {
+                if let Some(&src_idx) = node_by_sig.get(&v) {
+                    if src_idx != j {
+                        other_ref_count[src_idx] += 1;
+                    }
+                }
+            }
+        }
+        for r in &ir.registers {
+            let mut m = r.data.used_vars_mask() | r.clk.used_vars_mask();
+            if let Some(ref ce) = r.ce {
+                m |= ce.used_vars_mask();
+            }
+            if let Some(ref ar) = r.ar {
+                m |= ar.used_vars_mask();
+            }
+            if let Some(ref ap) = r.ap {
+                m |= ap.used_vars_mask();
+            }
+            while let Some(v) = m.pop_first() {
+                if let Some(&src_idx) = node_by_sig.get(&v) {
+                    other_ref_count[src_idx] += 1;
+                    direct_sink[src_idx] = true;
+                }
+            }
+        }
+        for o in &ir.outputs {
+            if o.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(ref oe) = o.oe {
+                let mut m = oe.used_vars_mask();
+                while let Some(v) = m.pop_first() {
+                    if let Some(&src_idx) = node_by_sig.get(&v) {
+                        other_ref_count[src_idx] += 1;
+                        direct_sink[src_idx] = true;
+                    }
+                }
+            }
+            if o.direct_reg.is_some() {
+                continue;
+            }
+            if o.data.cubes.len() == 1
+                && o.data.cubes[0].literal_count() == 1
+                && o.data.cubes[0].neg.is_empty()
+            {
+                let sig = o.data.cubes[0].pos.first_var().unwrap();
+                if let Some(&src_idx) = node_by_sig.get(&sig) {
+                    out_merge_count[src_idx] += 1;
+                    continue;
+                }
+            }
+            let mut m = o.data.used_vars_mask();
+            while let Some(v) = m.pop_first() {
+                if let Some(&src_idx) = node_by_sig.get(&v) {
+                    other_ref_count[src_idx] += 1;
+                    direct_sink[src_idx] = true;
+                }
+            }
+        }
+
+        // Build downstream adjacency list for `sink_dist`
+        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for (j, other) in ir.nodes.iter().enumerate() {
+            let mut m = other.expr.used_vars_mask();
+            while let Some(v) = m.pop_first() {
+                if let Some(&src_idx) = node_by_sig.get(&v) {
+                    if src_idx != j {
+                        consumers[src_idx].push(j);
+                    }
+                }
+            }
+        }
+
+        fn calc_sink(
+            idx: usize,
+            out_merge_count: &[usize],
+            other_ref_count: &[usize],
+            direct_sink: &[bool],
+            consumers: &[Vec<usize>],
+            memo: &mut [Option<usize>],
+            visiting: &mut [bool],
+        ) -> usize {
+            if let Some(d) = memo[idx] {
+                return d;
+            }
+            if visiting[idx] {
+                return 1;
+            }
+            if out_merge_count[idx] == 1 && other_ref_count[idx] == 0 {
+                memo[idx] = Some(0);
+                return 0;
+            }
+            visiting[idx] = true;
+            let mut best = if direct_sink[idx] || out_merge_count[idx] >= 2 {
+                1usize
+            } else {
+                0usize
+            };
+            for &dst in &consumers[idx] {
+                best = best.max(
+                    1 + calc_sink(
+                        dst,
+                        out_merge_count,
+                        other_ref_count,
+                        direct_sink,
+                        consumers,
+                        memo,
+                        visiting,
+                    ),
+                );
+            }
+            visiting[idx] = false;
+            memo[idx] = Some(best);
+            best
+        }
+
+        let mut sink_memo = vec![None; n_nodes];
+        let mut sink_visit = vec![false; n_nodes];
+        let sink_dist: Vec<usize> = (0..n_nodes)
+            .map(|i| {
+                calc_sink(
+                    i,
+                    &out_merge_count,
+                    &other_ref_count,
+                    &direct_sink,
+                    &consumers,
+                    &mut sink_memo,
+                    &mut sink_visit,
+                )
+            })
+            .collect();
+
+        let total_levels: Vec<usize> = (0..n_nodes)
+            .map(|i| arrival_depth[i] + sink_dist[i])
+            .collect();
+        let global_max = total_levels.iter().copied().max().unwrap_or(1).max(1);
+
+        let max_lits_ok = |sop: &Sop| -> bool {
+            sop.cubes
+                .iter()
+                .all(|c| (c.literal_count() as usize) <= MAX_SPEED_CUBE_LITS)
+        };
+
+        let mut best_cand: Option<((bool, bool, usize, isize, std::cmp::Reverse<usize>), CpldIr)> =
+            None;
+
+        for i in 0..n_nodes {
+            if sink_dist[i] == 0 && total_levels[i] <= 1 {
+                continue;
+            }
+            let sig = ir.nodes[i].signal;
+            let bit = VarMask::bit(sig);
+            let expr = ir.nodes[i].expr.clone();
+            if !(expr.used_vars_mask() & bit).is_empty() || expr.cubes.len() > MAX_SPEED_SUM_CUBES {
+                continue;
+            }
+
+            let sop_uses_neg = |s: &Sop| s.cubes.iter().any(|c| !(c.neg & bit).is_empty());
+            let mut needs_neg = false;
+            for (j, other) in ir.nodes.iter().enumerate() {
+                if j != i && sop_uses_neg(&other.expr) {
+                    needs_neg = true;
+                }
+            }
+            for r in &ir.registers {
+                if sop_uses_neg(&r.data)
+                    || sop_uses_neg(&r.clk)
+                    || r.ce.as_ref().map(sop_uses_neg).unwrap_or(false)
+                    || r.ar.as_ref().map(sop_uses_neg).unwrap_or(false)
+                    || r.ap.as_ref().map(sop_uses_neg).unwrap_or(false)
+                {
+                    needs_neg = true;
+                }
+            }
+            for o in &ir.outputs {
+                if (o.direct_reg.is_none() && sop_uses_neg(&o.data))
+                    || o.oe.as_ref().map(sop_uses_neg).unwrap_or(false)
+                {
+                    needs_neg = true;
+                }
+            }
+            let neg_expr = if needs_neg {
+                let ne = minimize_sop(&complement_sop(&expr));
+                if ne.cubes.len() > MAX_SPEED_SUM_CUBES {
+                    continue;
+                }
+                ne
+            } else {
+                Sop::zero()
+            };
+
+            let mut ok = true;
+            for (j, other) in ir.nodes.iter().enumerate() {
+                if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
+                    let sub = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                    if (sub.used_vars_mask().count_ones() as usize) > MAX_SPEED_VARS
+                        || !max_lits_ok(&sub)
+                        || comb_mc_cost_no_flb(&sub, 5).1 > MAX_SPEED_SUM_CUBES
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for (reg_idx, reg) in ir.registers.iter().enumerate() {
+                    for ctrl in [&reg.clk]
+                        .into_iter()
+                        .chain(reg.ar.iter())
+                        .chain(reg.ap.iter())
+                    {
+                        if !(ctrl.used_vars_mask() & bit).is_empty() {
+                            let sub = substitute_var_in_sop(ctrl, sig, &expr, &neg_expr);
+                            if sub.cubes.len() > 1 || !max_lits_ok(&sub) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    let touches_ce = reg
+                        .ce
+                        .as_ref()
+                        .map(|c| !(c.used_vars_mask() & bit).is_empty())
+                        .unwrap_or(false);
+                    let sub_ce = if touches_ce {
+                        let s = substitute_var_in_sop(
+                            reg.ce.as_ref().unwrap(),
+                            sig,
+                            &expr,
+                            &neg_expr,
+                        );
+                        if s.cubes.len() > 1 || !max_lits_ok(&s) {
+                            ok = false;
+                            break;
+                        }
+                        Some(s)
+                    } else {
+                        reg.ce.clone()
+                    };
+                    if !(reg.data.used_vars_mask() & bit).is_empty() || touches_ce {
+                        let sub_d = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
+                        if (sub_d.used_vars_mask().count_ones() as usize) > MAX_SPEED_VARS
+                            || !max_lits_ok(&sub_d)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let sc = reg_mc_cost_no_flb(reg, &sub_d, &sub_ce).1;
+                        let mut cap = MAX_SPEED_SUM_CUBES;
+                        for (oidx, o) in ir.outputs.iter().enumerate() {
+                            if o.direct_reg == Some(reg_idx) {
+                                if let Some(&lcap) = locked_out_cube_caps.get(&oidx) {
+                                    cap = cap.min(lcap);
+                                }
+                            }
+                        }
+                        if sc > cap {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                for (oidx, out) in ir.outputs.iter().enumerate() {
+                    if let Some(ref oe) = out.oe {
+                        if !(oe.used_vars_mask() & bit).is_empty() {
+                            let sub = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                            if sub.cubes.len() > 1 || !max_lits_ok(&sub) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if out.direct_reg.is_none() && !(out.data.used_vars_mask() & bit).is_empty() {
+                        let sub = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                        let base_slots = if out.oe.is_some() { 4 } else { 5 };
+                        let cap = locked_out_cube_caps
+                            .get(&oidx)
+                            .copied()
+                            .unwrap_or(MAX_SPEED_SUM_CUBES)
+                            .min(MAX_SPEED_SUM_CUBES);
+                        if (sub.used_vars_mask().count_ones() as usize) > MAX_SPEED_VARS
+                            || !max_lits_ok(&sub)
+                            || comb_mc_cost_no_flb(&sub, base_slots).1 > cap
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+
+            let mut cand_ir = ir.clone();
+            for (j, other) in cand_ir.nodes.iter_mut().enumerate() {
+                if j != i && !(other.expr.used_vars_mask() & bit).is_empty() {
+                    other.expr = substitute_var_in_sop(&other.expr, sig, &expr, &neg_expr);
+                }
+            }
+            for reg in &mut cand_ir.registers {
+                reg.data = substitute_var_in_sop(&reg.data, sig, &expr, &neg_expr);
+                reg.clk = substitute_var_in_sop(&reg.clk, sig, &expr, &neg_expr);
+                if let Some(ref mut ce) = reg.ce {
+                    *ce = substitute_var_in_sop(ce, sig, &expr, &neg_expr);
+                }
+                if let Some(ref mut ar) = reg.ar {
+                    *ar = substitute_var_in_sop(ar, sig, &expr, &neg_expr);
+                }
+                if let Some(ref mut ap) = reg.ap {
+                    *ap = substitute_var_in_sop(ap, sig, &expr, &neg_expr);
+                }
+            }
+            for out in &mut cand_ir.outputs {
+                if out.direct_reg.is_none() {
+                    out.data = substitute_var_in_sop(&out.data, sig, &expr, &neg_expr);
+                }
+                if let Some(ref mut oe) = out.oe {
+                    *oe = substitute_var_in_sop(oe, sig, &expr, &neg_expr);
+                }
+            }
+            cand_ir.nodes.remove(i);
+
+            let new_mcs = estimate_mcs(&cand_ir);
+            if new_mcs > target_max_mcs {
+                continue;
+            }
+            let delta_mc = new_mcs as isize - cur_mcs as isize;
+            let key = (
+                sink_dist[i] > 0,
+                total_levels[i] == global_max,
+                total_levels[i],
+                -delta_mc,
+                std::cmp::Reverse(i),
+            );
+            if best_cand.as_ref().map(|b| key > b.0).unwrap_or(true) {
+                best_cand = Some((key, cand_ir));
+            }
+        }
+
+        let Some((_, next_ir)) = best_cand else {
+            break;
+        };
+        *ir = next_ir;
     }
 
     Ok(())
