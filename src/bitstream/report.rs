@@ -8,6 +8,7 @@ use crate::timing::TimingReport;
 
 pub fn format_fit_report(
     design_name: &str,
+    device_name: &str,
     db: &ChipDb,
     package: &str,
     fit: &FitResult,
@@ -17,8 +18,8 @@ pub fn format_fit_report(
     let _ = writeln!(out, "atf15xx-fitter Report for {design_name}");
     let _ = writeln!(
         out,
-        "Device: {:?}  Package: {}  Macrocells: {}/{}",
-        db.family,
+        "Device: {}  Package: {}  Macrocells: {}/{}",
+        device_name,
         package,
         fit.used_macrocells,
         db.macrocells.len()
@@ -45,10 +46,28 @@ pub fn format_fit_report(
     for line in &fit.pin_summary {
         let _ = writeln!(out, "  {line}");
     }
-    let _ = writeln!(out, "\nStatic Timing Summary (speed grade -{}):", timing.speed_grade);
+    if timing.low_power {
+        let _ = writeln!(
+            out,
+            "\nStatic Timing Summary (speed grade -{}, reduced-power mode):",
+            timing.speed_grade
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nStatic Timing Summary (speed grade -{}):",
+            timing.speed_grade
+        );
+    }
     let _ = writeln!(out, "  Worst Combinational tPD: {:.1} ns", timing.max_tpd_ns);
     let _ = writeln!(out, "  Worst Setup Time tSU:    {:.1} ns", timing.max_tsu_ns);
     let _ = writeln!(out, "  Worst Clock-to-Out tCO:  {:.1} ns", timing.max_tco_ns);
+    if let Some(tzx) = timing.max_tzx_ns {
+        let _ = writeln!(out, "  Worst Output Enable tZX: {:.1} ns", tzx);
+    }
+    if let Some(tclr) = timing.max_tclr_ns {
+        let _ = writeln!(out, "  Async Clear/Preset tCLR: {:.1} ns", tclr);
+    }
     if let Some(fmax) = timing.est_fmax_mhz {
         let _ = writeln!(out, "  Estimated Max Clock:     {:.1} MHz", fmax);
     }

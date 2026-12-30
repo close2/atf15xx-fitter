@@ -27,6 +27,49 @@ pub enum DeviceFamily {
     Atf1508As,
 }
 
+/// Ordering / voltage-power variant of an ATF15xx device family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceVariant {
+    #[default]
+    As,
+    Asl,
+    Asv,
+    Asvl,
+}
+
+impl DeviceVariant {
+    pub fn parse_name(s: &str) -> Self {
+        let up = s.trim().to_ascii_uppercase();
+        if up.contains("ASVL") {
+            Self::Asvl
+        } else if up.contains("ASL") {
+            Self::Asl
+        } else if up.contains("ASV") {
+            Self::Asv
+        } else {
+            Self::As
+        }
+    }
+
+    pub const fn default_speed_grade(self) -> u8 {
+        match self {
+            Self::As => 10,
+            Self::Asl => 25,
+            Self::Asv => 15,
+            Self::Asvl => 20,
+        }
+    }
+
+    pub const fn catalog_speed_grades(self) -> &'static [u8] {
+        match self {
+            Self::As => &[7, 10],
+            Self::Asl => &[25],
+            Self::Asv => &[15],
+            Self::Asvl => &[20],
+        }
+    }
+}
+
 impl DeviceFamily {
     pub const fn macrocell_count(self) -> usize {
         match self {
@@ -45,6 +88,23 @@ impl DeviceFamily {
             Self::Atf1502As => "ATF1502AS",
             Self::Atf1504As => "ATF1504AS",
             Self::Atf1508As => "ATF1508AS",
+        }
+    }
+
+    pub const fn variant_name(self, variant: DeviceVariant) -> &'static str {
+        match (self, variant) {
+            (Self::Atf1502As, DeviceVariant::As) => "ATF1502AS",
+            (Self::Atf1502As, DeviceVariant::Asl) => "ATF1502ASL",
+            (Self::Atf1502As, DeviceVariant::Asv) => "ATF1502ASV",
+            (Self::Atf1502As, DeviceVariant::Asvl) => "ATF1502ASVL",
+            (Self::Atf1504As, DeviceVariant::As) => "ATF1504AS",
+            (Self::Atf1504As, DeviceVariant::Asl) => "ATF1504ASL",
+            (Self::Atf1504As, DeviceVariant::Asv) => "ATF1504ASV",
+            (Self::Atf1504As, DeviceVariant::Asvl) => "ATF1504ASVL",
+            (Self::Atf1508As, DeviceVariant::As) => "ATF1508AS",
+            (Self::Atf1508As, DeviceVariant::Asl) => "ATF1508ASL",
+            (Self::Atf1508As, DeviceVariant::Asv) => "ATF1508ASV",
+            (Self::Atf1508As, DeviceVariant::Asvl) => "ATF1508ASVL",
         }
     }
 
@@ -143,10 +203,11 @@ pub fn compile_design(
     // Verify the final bitstream directly against the untouched pre-optimization IR!
     crate::verify::equiv::verify_fitted_bitstream(db, &pre_opt_ir, &fit, &fit.fuses, options)?;
     let timing = analyze_timing(family, options.speed_grade, options.low_power, &fit);
+    let device_name = family.variant_name(options.device_variant);
 
     let header = format!(
         "JEDEC file for: {} {}\nCreated by: atf15xx-fitter {}\nDesign: {}",
-        family.canonical_name(),
+        device_name,
         resolved_pkg,
         env!("CARGO_PKG_VERSION"),
         ir.design_name
@@ -154,7 +215,8 @@ pub fn compile_design(
     let jed = JedecFile::new(header.clone(), fit.fuses.clone());
     let jed_text = jed.to_jed_string();
     let svf_text = generate_svf(family, &fit.fuses, &header)?;
-    let fit_report = format_fit_report(&ir.design_name, db, &resolved_pkg, &fit, &timing);
+    let fit_report =
+        format_fit_report(&ir.design_name, device_name, db, &resolved_pkg, &fit, &timing);
 
     Ok(CompiledArtifacts {
         jed_text,

@@ -2083,3 +2083,108 @@ fn round6_pla_bidir_dedup_role_conflicts_bounded_or_and_sop_cap() {
     assert!(parse_yosys_json(const_in, None).is_err());
 }
 
+#[test]
+fn datasheet_timing_grades_trpa_and_device_variant_headers() {
+    use std::collections::BTreeMap;
+
+    use atf15xx_fitter::DeviceVariant;
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, SignalKind, Sop};
+    use atf15xx_fitter::pnr::FitResult;
+    use atf15xx_fitter::timing::analyze_timing;
+
+    let base_fit = FitResult {
+        fuses: Vec::new(),
+        input_pads: BTreeMap::new(),
+        output_pads: BTreeMap::new(),
+        register_mcs: BTreeMap::from([(0, 0)]),
+        used_macrocells: 1,
+        used_product_terms: 1,
+        used_foldbacks: 0,
+        max_cascade_hops: 0,
+        max_comb_levels: 1,
+        has_comb_paths: true,
+        uses_global_clock: true,
+        uses_array_clock: false,
+        uses_pterm_ce: false,
+        uses_pterm_oe: false,
+        uses_pterm_async: false,
+        has_array_reg_data: true,
+        any_slow_slew_output: false,
+        block_stats: Vec::new(),
+        pin_summary: Vec::new(),
+    };
+
+    for (grade, exp_tpd, exp_tsu, exp_tco, exp_fmax) in [
+        (7u8, 7.5, 6.0, 4.5, 125.0),
+        (10, 10.0, 7.0, 5.0, 100.0),
+        (15, 15.0, 11.0, 9.0, 76.9),
+        (20, 20.0, 13.5, 12.0, 66.0),
+        (25, 25.0, 20.0, 13.0, 50.0),
+    ] {
+        let rep = analyze_timing(DeviceFamily::Atf1504As, grade, false, &base_fit);
+        assert!((rep.max_tpd_ns - exp_tpd).abs() < 1e-6, "grade -{grade} tPD");
+        assert!((rep.max_tsu_ns - exp_tsu).abs() < 1e-6, "grade -{grade} tSU");
+        assert!((rep.max_tco_ns - exp_tco).abs() < 1e-6, "grade -{grade} tCO");
+        assert!(
+            (rep.est_fmax_mhz.unwrap() - exp_fmax).abs() < 0.05,
+            "grade -{grade} fCNT: got {:?}",
+            rep.est_fmax_mhz
+        );
+    }
+
+    // Reduced-power mode (-10, tRPA = 11.0 ns) adds tRPA to tLAD, tSEXP, tLAC, tIC, tACL/tACH.
+    let mut lp_fit = base_fit.clone();
+    lp_fit.used_foldbacks = 1;
+    lp_fit.uses_pterm_oe = true;
+    lp_fit.uses_pterm_async = true;
+    let lp_rep = analyze_timing(DeviceFamily::Atf1504As, 10, true, &lp_fit);
+    assert!((lp_rep.max_tpd_ns - 37.0).abs() < 1e-6); // (10+11) + (5+11)
+    assert!((lp_rep.max_tzx_ns.unwrap() - 16.0).abs() < 1e-6); // 5 + 11
+    assert!((lp_rep.max_tclr_ns.unwrap() - 20.5).abs() < 1e-6); // 0.5 + 1 + 5 + 11 + 3
+    let lp_simple = analyze_timing(DeviceFamily::Atf1504As, 10, true, &base_fit);
+    assert!((lp_simple.max_tpd_ns - 21.0).abs() < 1e-6); // 10 + 11
+
+    let mut aclk_fit = base_fit.clone();
+    aclk_fit.uses_global_clock = false;
+    aclk_fit.uses_array_clock = true;
+    let aclk_rep = analyze_timing(DeviceFamily::Atf1504As, 10, true, &aclk_fit);
+    assert!((aclk_rep.max_tco_ns - 21.0).abs() < 1e-6); // tACOP(10) + tRPA(11)
+    // Period floor: max(10 + 11, (4+11)+(4+11)) = 30.0 ns -> 33.3 MHz
+    assert!((aclk_rep.est_fmax_mhz.unwrap() - (1000.0 / 30.0)).abs() < 1e-6);
+
+    // DeviceVariant helpers and exact part-family labels in JEDEC header and .fit report.
+    assert_eq!(DeviceVariant::parse_name("ATF1504AS"), DeviceVariant::As);
+    assert_eq!(DeviceVariant::parse_name("ATF1504ASL"), DeviceVariant::Asl);
+    assert_eq!(DeviceVariant::parse_name("ATF1504ASV"), DeviceVariant::Asv);
+    assert_eq!(DeviceVariant::parse_name("ATF1504ASVL"), DeviceVariant::Asvl);
+    assert_eq!(DeviceVariant::As.default_speed_grade(), 10);
+    assert_eq!(DeviceVariant::Asl.default_speed_grade(), 25);
+    assert_eq!(DeviceVariant::Asv.default_speed_grade(), 15);
+    assert_eq!(DeviceVariant::Asvl.default_speed_grade(), 20);
+    assert_eq!(DeviceVariant::As.catalog_speed_grades(), &[7, 10]);
+    assert_eq!(DeviceVariant::Asl.catalog_speed_grades(), &[25]);
+    assert_eq!(DeviceVariant::Asv.catalog_speed_grades(), &[15]);
+    assert_eq!(DeviceVariant::Asvl.catalog_speed_grades(), &[20]);
+
+    let mut ir = CpldIr::new("asl_header_check");
+    let a = ir.intern_signal("a", SignalKind::InputPad).unwrap();
+    ir.inputs.push(("a".to_string(), a));
+    ir.outputs.push(IrOutput {
+        name: "y".to_string(),
+        data: Sop::var(a, true),
+        direct_reg: None,
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    let mut opts = FitterOptions::default();
+    opts.device_variant = DeviceVariant::Asl;
+    opts.speed_grade = DeviceVariant::Asl.default_speed_grade();
+    let res = compile_design(DeviceFamily::Atf1504As, "PLCC44", ir, &opts)
+        .expect("ATF1504ASL header check compiles");
+    assert!(res.jed_text.contains("JEDEC file for: ATF1504ASL PLCC44"));
+    assert!(res.fit_report.contains("Device: ATF1504ASL  Package: PLCC44"));
+    assert!((res.timing.max_tpd_ns - 25.0).abs() < 1e-6);
+}
+

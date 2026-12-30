@@ -7,7 +7,7 @@ use atf15xx_fitter::frontend::constraints::apply_pin_constraints;
 use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
 use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
 use atf15xx_fitter::ir::{FitterOptions, PreassignMode};
-use atf15xx_fitter::{DeviceFamily, compile_design};
+use atf15xx_fitter::{DeviceFamily, DeviceVariant, compile_design};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputFormat {
@@ -28,20 +28,21 @@ fn print_usage() {
          \x20 -o, --output <FILE>         Output JEDEC file (.jed) [default: <input_stem>.jed]\n\
          \x20 --svf <FILE>                Optional JTAG SVF output (.svf)\n\
          \x20 --report <FILE>             Optional fitter report output (.fit) [default: <output_stem>.fit]\n\
-         \x20 -d, --tech <DEVICE>         Target device (ATF1502AS, ATF1504AS, ATF1508AS, ATF1502ASV, ...)\n\
+         \x20 -d, --tech <DEVICE>         Target device (ATF1502AS/ASL, ATF1504AS/ASL/ASV/ASVL, ATF1508AS/ASL, ...)\n\
          \x20 -p, --device, -dev <PKG>    Target package or CUPL mnemonic (PLCC44, TQFP44, PLCC68, PLCC84, PQFP100, TQFP100, PQFP160, p1502c44, ...)\n\
          \x20 --pins <FILE.pin>           Optional pin constraint file (.pin)\n\
          \x20 --top <MODULE>              Top module name for multi-module Yosys JSON\n\
          \x20 -ifmt, --format <FMT>       Input format: auto, json, tt2, pla\n\
          \x20 -preassign <MODE>           Pin constraint handling: keep (default), try, ignore\n\
-         \x20 -tpd, --speed <GRADE>       Speed grade in ns: 7, 10 (default), 15\n\
+         \x20 -tpd, --speed <GRADE>       Speed grade in ns: 7, 10, 15, 20, 25 (defaults per variant: AS=10, ASL=25, ASV=15, ASVL=20)\n\
          \x20 -O, --opt <area|speed>      Optimization goal: area (default) or speed\n\
          \x20 --optimize-speed            Spend spare macrocells to flatten critical paths into parallel cascades\n\
+         \x20 --low-power <on|off>        Enable macrocell reduced-power mode (adds tRPA; default: off)\n\
          \x20 --jtag <on|off>             Reserve JTAG ISP pins (default: on)\n\
          \x20 --pin-keeper <on|off>       Enable bus-keeper termination (default: off)\n\
          \x20 --power-reset <on|off>      Enable large power-on reset hysteresis (default: off)\n\
-         \x20 --power-up-reset <0|1|auto> Force default register power-up state (default: auto)\n\
-         \x20 -str, -strategy <KEY=VAL>   Legacy Atmel strategy option (JTAG=off, pin_keep=on, output_fast=off, ...)\n\
+         \x20 --power-up-reset <0|1|auto> Default register power-up state when not initialized in source (default: auto)\n\
+         \x20 -str, -strategy <KEY=VAL>   Legacy Atmel strategy option (JTAG=off, low_power=on, pin_keep=on, output_fast=off, ...)\n\
          \x20 -h, --help                  Show this help message\n\
          \x20 -V, --version               Show version",
         env!("CARGO_PKG_VERSION")
@@ -89,6 +90,7 @@ fn apply_strategy_kv(
     opts: &mut FitterOptions,
     fmt: &mut InputFormat,
     pin_file: &mut Option<PathBuf>,
+    explicit_speed_grade: &mut bool,
 ) -> Result<(), String> {
     match key.trim().to_ascii_lowercase().as_str() {
         "jtag" => opts.jtag_enabled = parse_on_off(val)?,
@@ -104,6 +106,7 @@ fn apply_strategy_kv(
                 .parse::<u8>()
                 .map_err(|_| format!("invalid tPD speed grade '{val}'"))?;
             opts.speed_grade = validate_speed_grade(g)?;
+            *explicit_speed_grade = true;
         }
         "power_reset" => opts.power_reset_hysteresis = parse_on_off(val)?,
         "power_up_reset" => opts.power_up_reset = parse_power_up_reset(val)?,
@@ -158,6 +161,7 @@ fn run() -> Result<(), String> {
     let mut top_module: Option<String> = None;
     let mut fmt = InputFormat::Auto;
     let mut opts = FitterOptions::default();
+    let mut explicit_speed_grade = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -194,16 +198,27 @@ fn run() -> Result<(), String> {
                             .parse()
                             .map_err(|_| format!("invalid speed grade '{inline_val}'"))?;
                         opts.speed_grade = validate_speed_grade(g)?;
+                        explicit_speed_grade = true;
                     }
                     "--optimize-speed" | "--opt-speed" => {
                         opts.optimize_speed = parse_on_off(inline_val)?;
+                    }
+                    "--low-power" => {
+                        opts.low_power = parse_on_off(inline_val)?;
                     }
                     "--jtag" => opts.jtag_enabled = parse_on_off(inline_val)?,
                     "--pin-keeper" => opts.pin_keeper = parse_on_off(inline_val)?,
                     "--power-reset" => opts.power_reset_hysteresis = parse_on_off(inline_val)?,
                     "--power-up-reset" => opts.power_up_reset = parse_power_up_reset(inline_val)?,
                     "-ifmt" | "--format" => {
-                        apply_strategy_kv("ifmt", inline_val, &mut opts, &mut fmt, &mut pin_file)?;
+                        apply_strategy_kv(
+                            "ifmt",
+                            inline_val,
+                            &mut opts,
+                            &mut fmt,
+                            &mut pin_file,
+                            &mut explicit_speed_grade,
+                        )?;
                     }
                     _ => return Err(format!("unrecognized option '{a}'")),
                 }
@@ -286,7 +301,14 @@ fn run() -> Result<(), String> {
             "-ifmt" | "--format" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing argument for -ifmt/--format")?;
-                apply_strategy_kv("ifmt", v, &mut opts, &mut fmt, &mut pin_file)?;
+                apply_strategy_kv(
+                    "ifmt",
+                    v,
+                    &mut opts,
+                    &mut fmt,
+                    &mut pin_file,
+                    &mut explicit_speed_grade,
+                )?;
             }
             "-preassign" | "--preassign" => {
                 i += 1;
@@ -300,9 +322,15 @@ fn run() -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid speed grade '{v}'"))?;
                 opts.speed_grade = validate_speed_grade(g)?;
+                explicit_speed_grade = true;
             }
             "--optimize-speed" | "--opt-speed" => {
                 opts.optimize_speed = true;
+            }
+            "--low-power" => {
+                i += 1;
+                opts.low_power =
+                    parse_on_off(args.get(i).ok_or("missing argument for --low-power")?)?;
             }
             "--jtag" => {
                 i += 1;
@@ -338,19 +366,47 @@ fn run() -> Result<(), String> {
                     } else {
                         v
                     };
-                    apply_strategy_kv(k, val, &mut opts, &mut fmt, &mut pin_file)?;
+                    apply_strategy_kv(
+                        k,
+                        val,
+                        &mut opts,
+                        &mut fmt,
+                        &mut pin_file,
+                        &mut explicit_speed_grade,
+                    )?;
                 } else {
                     let key = first.clone();
                     if i + 1 < args.len() && args[i + 1] == "=" {
                         i += 2;
                         let val = args.get(i).ok_or("missing value after '=' in -strategy")?;
-                        apply_strategy_kv(&key, val, &mut opts, &mut fmt, &mut pin_file)?;
+                        apply_strategy_kv(
+                            &key,
+                            val,
+                            &mut opts,
+                            &mut fmt,
+                            &mut pin_file,
+                            &mut explicit_speed_grade,
+                        )?;
                     } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                         i += 1;
                         let val = args[i].trim_start_matches('=');
-                        apply_strategy_kv(&key, val, &mut opts, &mut fmt, &mut pin_file)?;
+                        apply_strategy_kv(
+                            &key,
+                            val,
+                            &mut opts,
+                            &mut fmt,
+                            &mut pin_file,
+                            &mut explicit_speed_grade,
+                        )?;
                     } else {
-                        apply_strategy_kv(&key, "on", &mut opts, &mut fmt, &mut pin_file)?;
+                        apply_strategy_kv(
+                            &key,
+                            "on",
+                            &mut opts,
+                            &mut fmt,
+                            &mut pin_file,
+                            &mut explicit_speed_grade,
+                        )?;
                     }
                 }
             }
@@ -373,7 +429,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    // Resolve device family & package (remember legacy `-dev p1502c44` encodes BOTH!)
+    // Resolve device family, variant & package (remember legacy `-dev p1502c44` encodes BOTH!)
     let family = if let Some(ref t) = tech_arg {
         DeviceFamily::parse_name(t).ok_or_else(|| {
             format!("unsupported device family '{t}' (expected ATF1502AS, ATF1504AS, or ATF1508AS)")
@@ -383,6 +439,28 @@ fn run() -> Result<(), String> {
     } else {
         DeviceFamily::Atf1502As
     };
+    opts.device_variant =
+        DeviceVariant::parse_name(tech_arg.as_deref().or(pkg_arg.as_deref()).unwrap_or(""));
+    if !explicit_speed_grade {
+        opts.speed_grade = opts.device_variant.default_speed_grade();
+    } else if !opts
+        .device_variant
+        .catalog_speed_grades()
+        .contains(&opts.speed_grade)
+    {
+        let listed = opts
+            .device_variant
+            .catalog_speed_grades()
+            .iter()
+            .map(|g| format!("-{g}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "warning: speed grade -{} is not a standard datasheet grade for {} (listed grades: {listed})",
+            opts.speed_grade,
+            family.variant_name(opts.device_variant)
+        );
+    }
 
     let package = pkg_arg.unwrap_or_else(|| match family {
         DeviceFamily::Atf1502As | DeviceFamily::Atf1504As => "PLCC44".to_string(),

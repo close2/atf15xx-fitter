@@ -5,6 +5,19 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        type: string
+        required: false
+        description: "Existing tag (e.g. v1.0.1) when backfilling crates.io or AUR"
+      publish_crates:
+        type: boolean
+        default: false
+        description: "Publish release_tag to crates.io"
+      publish_aur:
+        type: boolean
+        default: false
+        description: "Publish release_tag to Arch AUR"
 
 permissions:
   contents: read
@@ -12,6 +25,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && !inputs.publish_crates && !inputs.publish_aur)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,6 +46,11 @@ jobs:
             archive: tar.gz
             run_tests: true
             use_musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            run_tests: true
+            use_musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -117,6 +136,7 @@ jobs:
             chmod +x "${STAGE}/atf15xx-fitter"
           fi
           cp LICENSE README.md "${STAGE}/"
+          cp data/LICENSE.prjbureau "${STAGE}/LICENSE.prjbureau"
           cp yosys/synth_atf15xx.ys "${STAGE}/yosys/"
 
       - name: Package tar.gz archive
@@ -136,9 +156,119 @@ jobs:
           path: atf15xx-fitter-${{ env.VERSION }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
 
+  package-linux:
+    name: Package Linux (.deb, .rpm, .apk)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && !inputs.publish_crates && !inputs.publish_aur)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^\[package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)"
+          if [[ -z "$CARGO_VER" ]]; then
+            echo "Failed to read package version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "VERSION=${CARGO_VER}" >> "$GITHUB_ENV"
+
+      - name: Install nFPM v2.49.2 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/nfpm.deb "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_amd64.deb"
+          echo "e0bdebb4da741c4aa36a807543769fef350f0c9c444e4838b57477162af75456  /tmp/nfpm.deb" | sha256sum -c -
+          sudo dpkg -i /tmp/nfpm.deb
+          rm -f /tmp/nfpm.deb
+          nfpm --version
+
+      - name: Download x86_64 static musl artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dl/x86_64
+
+      - name: Download aarch64 static musl artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-aarch64-unknown-linux-musl
+          path: dl/aarch64
+
+      - name: Build .deb, .rpm, and .apk packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pkgs dl/x86_64_ext dl/aarch64_ext
+          tar -xzf "dl/x86_64/atf15xx-fitter-${VERSION}-x86_64-unknown-linux-musl.tar.gz" -C dl/x86_64_ext
+          tar -xzf "dl/aarch64/atf15xx-fitter-${VERSION}-aarch64-unknown-linux-musl.tar.gz" -C dl/aarch64_ext
+
+          for spec in "amd64:x86_64-unknown-linux-musl:dl/x86_64_ext" "arm64:aarch64-unknown-linux-musl:dl/aarch64_ext"; do
+            IFS=: read -r nfpm_arch triple ext_dir <<< "$spec"
+            export NFPM_ARCH="$nfpm_arch"
+            export NFPM_VERSION="$VERSION"
+            export NFPM_BIN_PATH="${ext_dir}/atf15xx-fitter-${VERSION}-${triple}/atf15xx-fitter"
+            for fmt in deb rpm apk; do
+              nfpm pkg --config packaging/nfpm.yaml --packager "$fmt" --target pkgs/
+            done
+          done
+
+          ls -lh pkgs/
+
+      - name: Smoke-test packages in Debian, Fedora, and Alpine containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="atf15xx-fitter ${VERSION}"
+
+          # Verify arm64 .deb metadata
+          dpkg-deb --info "pkgs/atf15xx-fitter_${VERSION}_arm64.deb" | grep -E "^ Architecture: arm64$"
+
+          # Debian .deb install & execute
+          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" debian:stable-slim sh -eu -c '
+            dpkg -i "/pkgs/atf15xx-fitter_'"${VERSION}"'_amd64.deb"
+            out="$(/usr/bin/atf15xx-fitter --version)"
+            test "$out" = "'"${expected}"'"
+            test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
+            test -f /usr/share/atf15xx-fitter/yosys/synth_atf15xx.ys
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
+          '
+
+          # Fedora .rpm install & execute
+          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" fedora:latest sh -eu -c '
+            rpm -ivh "/pkgs/atf15xx-fitter-'"${VERSION}"'-1.x86_64.rpm"
+            out="$(/usr/bin/atf15xx-fitter --version)"
+            test "$out" = "'"${expected}"'"
+            test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
+          '
+
+          # Alpine .apk install & execute
+          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" alpine:latest sh -eu -c '
+            apk add --allow-untrusted "/pkgs/atf15xx-fitter_'"${VERSION}"'_x86_64.apk"
+            out="$(/usr/bin/atf15xx-fitter --version)"
+            test "$out" = "'"${expected}"'"
+            test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE
+            test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
+          '
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: pkgs/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, package-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -155,7 +285,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum atf15xx-fitter-* | sort -k2 > SHA256SUMS.txt
+          sha256sum atf15xx-fitter[-_]* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -164,3 +294,224 @@ jobs:
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  publish-crates:
+    name: Publish to crates.io
+    if: (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_CRATES_IO == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Validate release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: '${TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          echo "name=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Verify Cargo.toml matches tag
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^\[package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)"
+          if [[ "v${CARGO_VER}" != "$TAG" ]]; then
+            echo "Tag '${TAG}' does not match Cargo.toml version 'v${CARGO_VER}'" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check crates.io auth mode
+        id: auth_mode
+        shell: bash
+        env:
+          STATIC_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$STATIC_TOKEN" ]]; then
+            echo "has_static=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_static=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: crates_auth
+        if: steps.auth_mode.outputs.has_static == 'false'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish crate
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates_auth.outputs.token }}
+        run: cargo publish --locked
+
+  publish-aur:
+    name: Publish to Arch AUR
+    needs: [publish]
+    if: "!cancelled() && ((startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success' && vars.ENABLE_AUR == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_aur == true))"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: '${TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          echo "name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+
+      - name: Update PKGBUILDs with release SHA-256 checksums
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/SHA256SUMS.txt "https://github.com/${REPO}/releases/download/v${VERSION}/SHA256SUMS.txt"
+          curl -fsSL -o /tmp/src.tar.gz "https://github.com/${REPO}/archive/refs/tags/v${VERSION}.tar.gz"
+          SRC_SHA="$(sha256sum /tmp/src.tar.gz | awk '{print $1}')"
+          rm -f /tmp/src.tar.gz
+
+          python3 - "$VERSION" "$SRC_SHA" /tmp/SHA256SUMS.txt <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, src_sha, sums_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+          sums = {}
+          for line in sums_path.read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) == 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+
+          x64_name = f"atf15xx-fitter-{version}-x86_64-unknown-linux-musl.tar.gz"
+          arm_name = f"atf15xx-fitter-{version}-aarch64-unknown-linux-musl.tar.gz"
+          if x64_name not in sums or arm_name not in sums:
+              raise SystemExit(f"Missing musl archive checksums in SHA256SUMS.txt: {sorted(sums)}")
+
+          def sub_one(text: str, pattern: str, repl: str, path: Path) -> str:
+              new_text, count = re.subn(pattern, repl, text, flags=re.MULTILINE)
+              if count != 1:
+                  raise SystemExit(f"Expected 1 match for {pattern!r} in {path}, got {count}")
+              return new_text
+
+          bin_pb = Path("packaging/aur/atf15xx-fitter-bin/PKGBUILD")
+          t = bin_pb.read_text()
+          t = sub_one(t, r"^pkgver=.*$", f"pkgver={version}", bin_pb)
+          t = sub_one(t, r"^pkgrel=.*$", "pkgrel=1", bin_pb)
+          t = sub_one(t, r"^sha256sums_x86_64=.*$", f"sha256sums_x86_64=('{sums[x64_name]}')", bin_pb)
+          t = sub_one(t, r"^sha256sums_aarch64=.*$", f"sha256sums_aarch64=('{sums[arm_name]}')", bin_pb)
+          bin_pb.write_text(t)
+
+          src_pb = Path("packaging/aur/atf15xx-fitter/PKGBUILD")
+          s = src_pb.read_text()
+          s = sub_one(s, r"^pkgver=.*$", f"pkgver={version}", src_pb)
+          s = sub_one(s, r"^pkgrel=.*$", "pkgrel=1", src_pb)
+          s = sub_one(s, r"^sha256sums=.*$", f"sha256sums=('{src_sha}')", src_pb)
+          src_pb.write_text(s)
+          PY
+
+      - name: Generate .SRCINFO files in Arch Linux container
+        shell: bash
+        env:
+          AUR_PACKAGES: ${{ vars.AUR_PACKAGES || 'atf15xx-fitter-bin atf15xx-fitter' }}
+        run: |
+          set -euo pipefail
+          for pkg in $AUR_PACKAGES; do
+            docker run --rm -v "${PWD}/packaging/aur/${pkg}:/pkg:ro" archlinux:latest sh -eu -c '
+              useradd -m builder
+              cp /pkg/PKGBUILD /home/builder/PKGBUILD
+              chown builder:builder /home/builder/PKGBUILD
+              su - builder -c "cd /home/builder && makepkg --printsrcinfo"
+            ' > "packaging/aur/${pkg}/.SRCINFO"
+            cat "packaging/aur/${pkg}/.SRCINFO"
+          done
+
+      - name: Push updated packages to AUR
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME || 'Christian Loitsch' }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL || 'git@3.141.email' }}
+          AUR_PACKAGES: ${{ vars.AUR_PACKAGES || 'atf15xx-fitter-bin atf15xx-fitter' }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -t ed25519 aur.archlinux.org > /tmp/aur_known_hosts
+          actual_fp="$(ssh-keygen -lf /tmp/aur_known_hosts | awk '{print $2}')"
+          expected_fp="SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4"
+          if [[ "$actual_fp" != "$expected_fp" ]]; then
+            echo "AUR host key fingerprint mismatch: got '${actual_fp}', expected '${expected_fp}'" >&2
+            exit 1
+          fi
+          mv /tmp/aur_known_hosts ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/id_aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          git config --global user.name "$AUR_GIT_NAME"
+          git config --global user.email "$AUR_GIT_EMAIL"
+
+          for pkg in $AUR_PACKAGES; do
+            work="/tmp/aur-${pkg}"
+            rm -rf "$work"
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$work"
+            cp "packaging/aur/${pkg}/PKGBUILD" "packaging/aur/${pkg}/.SRCINFO" "$work/"
+            cd "$work"
+            git add PKGBUILD .SRCINFO
+            if git diff --cached --quiet; then
+              echo "${pkg} is already up to date at ${VERSION}"
+            else
+              git commit -m "Update to ${VERSION}"
+              git push origin HEAD:master
+            fi
+            cd - >/dev/null
+          done

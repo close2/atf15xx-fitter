@@ -34,6 +34,10 @@ pub struct FitResult {
     pub has_comb_paths: bool,
     pub uses_global_clock: bool,
     pub uses_array_clock: bool,
+    pub uses_pterm_ce: bool,
+    pub uses_pterm_oe: bool,
+    pub uses_pterm_async: bool,
+    pub has_array_reg_data: bool,
     pub any_slow_slew_output: bool,
     pub block_stats: Vec<BlockStat>,
     pub pin_summary: Vec<String>,
@@ -2048,6 +2052,10 @@ pub fn fit_design(
     let mut max_cascade_hops = 0usize;
     let mut uses_global_clock = false;
     let mut uses_array_clock = false;
+    let mut uses_pterm_ce = false;
+    let mut uses_pterm_oe = false;
+    let mut uses_pterm_async = false;
+    let mut has_array_reg_data = false;
     let mut any_slow_slew_output = false;
     let mut output_pads: BTreeMap<String, String> = BTreeMap::new();
     let mut register_mcs: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2132,6 +2140,7 @@ pub fn fit_design(
                     set_mc_opt(&mut fuses, mc_idx, "pt3_mux", "sum")?;
                     set_mc_opt(&mut fuses, mc_idx, "gclr_mux", "GCLR")?;
                 } else {
+                    uses_pterm_async = true;
                     pt_is_sum[2] = false;
                     pt_assigned[2] = Some(*fallback_cube);
                     set_mc_opt(&mut fuses, mc_idx, "pt3_mux", "ar")?;
@@ -2139,6 +2148,7 @@ pub fn fit_design(
                 }
             }
             ClearSource::ProductTerm(c) => {
+                uses_pterm_async = true;
                 pt_is_sum[2] = false;
                 pt_assigned[2] = Some(*c);
                 set_mc_opt(&mut fuses, mc_idx, "pt3_mux", "ar")?;
@@ -2174,6 +2184,7 @@ pub fn fit_design(
                         .and_then(|co| co.ce_cube)
                         .or(u.ce_cube);
                     if let Some(ce_c) = eff_ce {
+                        uses_pterm_ce = true;
                         pt_is_sum[3] = false;
                         pt_assigned[3] = Some(ce_c);
                         set_mc_opt(&mut fuses, mc_idx, "pt4_mux", "clk_ce")?;
@@ -2237,9 +2248,11 @@ pub fn fit_design(
         }
 
         if oe_uses_pt5 {
+            uses_pterm_oe = true;
             set_mc_opt(&mut fuses, mc_idx, "pt5_mux", "as_oe")?;
             set_mc_opt(&mut fuses, mc_idx, "pt5_func", "oe")?;
         } else if let Some(ap_c) = u.ap_cube {
+            uses_pterm_async = true;
             pt_is_sum[4] = false;
             pt_assigned[4] = Some(ap_c);
             set_mc_opt(&mut fuses, mc_idx, "pt5_mux", "as_oe")?;
@@ -2280,6 +2293,7 @@ pub fn fit_design(
             && u.copacked_reg.is_none();
 
         if u.copacked_reg.is_some() {
+            has_array_reg_data = true;
             // Logic Doubling: IO.A = xt (comb), FF.D = PT2 (fast), MC.FB = ffq (sync)
             set_mc_opt(&mut fuses, mc_idx, "storage", "dff")?;
             set_mc_opt(&mut fuses, mc_idx, "o_mux", "comb")?;
@@ -2287,6 +2301,9 @@ pub fn fit_design(
             set_mc_opt(&mut fuses, mc_idx, "d_mux", "fast")?;
             set_mc_opt(&mut fuses, mc_idx, "fb_mux", "sync")?;
         } else if let Some(sk) = u.storage {
+            if u.primary_reg_idx.is_some() && !uses_fast_pad {
+                has_array_reg_data = true;
+            }
             set_mc_opt(
                 &mut fuses,
                 mc_idx,
@@ -2639,6 +2656,10 @@ pub fn fit_design(
         has_comb_paths,
         uses_global_clock,
         uses_array_clock,
+        uses_pterm_ce,
+        uses_pterm_oe,
+        uses_pterm_async,
+        has_array_reg_data,
         any_slow_slew_output,
         block_stats,
         pin_summary,

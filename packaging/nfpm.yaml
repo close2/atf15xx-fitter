@@ -1,0 +1,43 @@
+name: "atf15xx-fitter"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${NFPM_VERSION}"
+release: "1"
+section: "electronics"
+priority: "optional"
+maintainer: "Christian Loitsch <git@3.141.email>"
+description: "Open-source place-and-route fitter for Microchip/Atmel ATF15xx CPLDs"
+homepage: "https://github.com/close2/atf15xx-fitter"
+license: "Apache-2.0 AND 0BSD"
+suggests:
+  - yosys
+  - openocd
+contents:
+  - src: "${NFPM_BIN_PATH}"
+    dst: "/usr/bin/atf15xx-fitter"
+    file_info:
+      mode: 0o755
+  - src: "yosys/synth_atf15xx.ys"
+    dst: "/usr/share/atf15xx-fitter/synth_atf15xx.ys"
+    file_info:
+      mode: 0o644
+  - src: "yosys/synth_atf15xx.ys"
+    dst: "/usr/share/atf15xx-fitter/yosys/synth_atf15xx.ys"
+    file_info:
+      mode: 0o644
+  - src: "README.md"
+    dst: "/usr/share/doc/atf15xx-fitter/README.md"
+    file_info:
+      mode: 0o644
+  - src: "LICENSE"
+    dst: "/usr/share/doc/atf15xx-fitter/copyright"
+    file_info:
+      mode: 0o644
+  - src: "LICENSE"
+    dst: "/usr/share/licenses/atf15xx-fitter/LICENSE"
+    file_info:
+      mode: 0o644
+  - src: "data/LICENSE.prjbureau"
+    dst: "/usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau"
+    file_info:
+      mode: 0o644

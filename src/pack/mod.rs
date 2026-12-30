@@ -428,7 +428,7 @@ pub fn plan_neighbor_foldbacks(
         .map(|u| 1 + u.required_cascade_donors())
         .sum();
 
-    // Speed cascade promotion: replace slower 3.5 ns self-PT1 Foldback NANDs with fast 1.0 ns
+    // Speed cascade promotion: replace slower 5.0 ns self-PT1 Foldback NANDs with fast 0.8 ns
     // parallel cascade donors (up to 3 hops) when spare macrocells fit within device capacity.
     if optimize_speed && !force_max_scarcity {
         let mut order: Vec<usize> = (0..units.len())

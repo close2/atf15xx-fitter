@@ -43,18 +43,18 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 
 ### Speed Optimization Mode (`--optimize-speed` / `-O speed`)
 
-Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) at the `-10` speed grade. In speed mode, `atf15xx-fitter` spends spare macrocells to flatten multi-level critical paths (`t_lad + t_rd = 6.8 ns` per extra buried feedback hop) into single-level SOPs and replaces slower `3.5 ns` Foldback NANDs (`t_sexp`) with fast `1.0 ns` parallel cascade donors (`t_pexp`).
+Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) at the `-10` speed grade (Microchip Table 1-4 datasheet timing). In speed mode, `atf15xx-fitter` spends spare macrocells to flatten multi-level critical paths (`t_comb + t_uim + t_lad = 8.0 ns` per extra buried feedback hop) into single-level SOPs and replaces slower `5.0 ns` Foldback NANDs (`t_sexp`) with fast `0.8 ns` parallel cascade donors (`t_pexp`).
 
 | Design | Device | `-O area` (default) | `-O speed` (`--optimize-speed`) | Delta |
 | --- | --- | --- | --- | --- |
-| `alu4_74181` (8-mode 4-bit ALU) | `ATF1502AS` | `22 MC / 2 FLB / 6 CAS`, `tPD = 49.5 ns` | **`24 MC / 0 FLB / 11 CAS`, `tPD = 33.4 ns`** | **`-16.1 ns (-32.5%)` tPD**, `+2 MC` |
-| `foldback_mux_dec` (guarded 8-way decoder) | `ATF1502AS` | `2 MC / 1 FLB / 1 CAS`, `tPD = 14.5 ns` | **`2 MC / 0 FLB / 1 CAS`, `tPD = 11.0 ns`** | **`-3.5 ns (-24.1%)` tPD**, `+0 MC` |
-| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `ATF1508AS` | `80 MC / 10 FLB / 8 CAS`, `Fmax = 37.2 MHz` | **`86 MC / 0 FLB / 14 CAS`, `Fmax = 41.0 MHz`** | **`+3.8 MHz (+10.2%)` Fmax**, `+6 MC` |
-| `spi_master` (8-bit SPI + divider + FSM) | `ATF1502AS` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 113.6 MHz` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 113.6 MHz` | Already optimal |
-| `uart_tx_8n1` (8N1 UART TX + prescaler) | `ATF1502AS` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 113.6 MHz` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 113.6 MHz` | Already optimal |
-| `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `ATF1502AS` | `3 MC / 0 FLB / 1 CAS`, `tPD = 17.8 ns` | `3 MC / 0 FLB / 1 CAS`, `tPD = 17.8 ns` | Already optimal |
-| `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `ATF1508AS` | `80 MC / 0 FLB / 4 CAS`, `tPD = 17.8 ns`, `Fmax = 60.2 MHz` | `80 MC / 0 FLB / 4 CAS`, `tPD = 17.8 ns`, `Fmax = 60.2 MHz` | Already optimal |
-| `shift_alu48` (48-bit shift/counter + `|q`) | `ATF1508AS` | `54 MC / 0 FLB / 0 CAS`, `tPD = 30.4 ns`, `Fmax = 34.2 MHz` | `54 MC / 0 FLB / 0 CAS`, `tPD = 30.4 ns`, `Fmax = 34.2 MHz` | Already optimal |
+| `alu4_74181` (8-mode 4-bit ALU) | `ATF1502AS` | `22 MC / 2 FLB / 6 CAS`, `tPD = 56.6 ns` | **`24 MC / 0 FLB / 11 CAS`, `tPD = 36.4 ns`** | **`-20.2 ns (-35.7%)` tPD**, `+2 MC` |
+| `foldback_mux_dec` (guarded 8-way decoder) | `ATF1502AS` | `2 MC / 1 FLB / 1 CAS`, `tPD = 15.8 ns` | **`2 MC / 0 FLB / 1 CAS`, `tPD = 10.8 ns`** | **`-5.0 ns (-31.6%)` tPD**, `+0 MC` |
+| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `ATF1508AS` | `80 MC / 10 FLB / 8 CAS`, `Fmax = 31.4 MHz` | **`86 MC / 0 FLB / 14 CAS`, `Fmax = 36.2 MHz`** | **`+4.8 MHz (+15.3%)` Fmax**, `+6 MC` |
+| `spi_master` (8-bit SPI + divider + FSM) | `ATF1502AS` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 100.0 MHz` | `17 MC / 0 FLB / 0 CAS`, `Fmax = 100.0 MHz` | Already optimal |
+| `uart_tx_8n1` (8N1 UART TX + prescaler) | `ATF1502AS` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 100.0 MHz` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 100.0 MHz` | Already optimal |
+| `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `ATF1502AS` | `3 MC / 0 FLB / 1 CAS`, `tPD = 18.8 ns` | `3 MC / 0 FLB / 1 CAS`, `tPD = 18.8 ns` | Already optimal |
+| `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `ATF1508AS` | `80 MC / 0 FLB / 4 CAS`, `tPD = 18.8 ns`, `Fmax = 53.2 MHz` | `80 MC / 0 FLB / 4 CAS`, `tPD = 18.8 ns`, `Fmax = 53.2 MHz` | Already optimal |
+| `shift_alu48` (48-bit shift/counter + `|q`) | `ATF1508AS` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | Already optimal |
 
 Why `atf15xx-fitter` wins on placement quality and fittability:
 - **RTL sharing + 256-variable SOP minimization:** `yosys/synth_atf15xx.ys` preserves Yosys `$alu` resource sharing without requiring an external `abc` binary, while `src/opt` minimizes both polarities, synthesizes `D`/`~D`/`T`/`~T` registers, exploits hardware `PT2`-XOR, and runs CSE plus fixed-point `ΔMC <= 0` node collapsing.
@@ -93,13 +93,38 @@ flowchart LR
 
 ### Prebuilt Binaries
 
-Download prebuilt release archives (each bundled with `yosys/synth_atf15xx.ys`, `README.md`, and `LICENSE`) from [GitHub Releases](https://github.com/close2/atf15xx-fitter/releases):
+Download prebuilt release archives (each bundled with `yosys/synth_atf15xx.ys`, `README.md`, `LICENSE`, and `LICENSE.prjbureau`) from [GitHub Releases](https://github.com/close2/atf15xx-fitter/releases):
 
-- **Linux:** `x86_64-unknown-linux-gnu`, static `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+- **Linux:** `x86_64-unknown-linux-gnu`, static `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, static `aarch64-unknown-linux-musl` (`.tar.gz`)
 - **Windows:** `x86_64-pc-windows-msvc` (`.zip`)
 - **macOS:** `aarch64-apple-darwin`, `x86_64-apple-darwin` (`.tar.gz`)
 
 Verify downloads with the published `SHA256SUMS.txt`.
+
+### Linux Distribution Packages & Package Managers
+
+Linux `.deb`, `.rpm`, and `.apk` packages wrap the static `musl` binaries (`amd64`/`x86_64` and `arm64`/`aarch64`), so they work across older and newer distro releases without `glibc` version constraints.
+
+- **Debian / Ubuntu / Raspberry Pi OS (`.deb`):**
+  ```bash
+  sudo apt install ./atf15xx-fitter_1.0.1_amd64.deb   # or _arm64.deb
+  ```
+- **Fedora / RHEL / Rocky / AlmaLinux / openSUSE (`.rpm`):**
+  ```bash
+  sudo dnf install https://github.com/close2/atf15xx-fitter/releases/download/v1.0.1/atf15xx-fitter-1.0.1-1.x86_64.rpm
+  ```
+- **Alpine Linux (`.apk`):**
+  ```bash
+  sudo apk add --allow-untrusted ./atf15xx-fitter_1.0.1_x86_64.apk   # or _aarch64.apk
+  ```
+- **Arch Linux (AUR):** *(see [`packaging/README.md`](packaging/README.md) for upstream publishing setup)*
+  ```bash
+  paru -S atf15xx-fitter-bin   # or atf15xx-fitter (builds from source)
+  ```
+- **Cargo / `cargo-binstall`:** *(once published to crates.io)*
+  ```bash
+  cargo binstall atf15xx-fitter   # or: cargo install atf15xx-fitter --locked
+  ```
 
 ### Build
 

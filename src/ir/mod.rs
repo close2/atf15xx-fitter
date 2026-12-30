@@ -393,6 +393,7 @@ pub struct FitterOptions {
     pub open_drain_default: bool,
     pub security: bool,
     pub speed_grade: u8,
+    pub device_variant: crate::DeviceVariant,
     pub ues_ascii: Option<[u8; 2]>,
     pub optimize_speed: bool,
     /// Optional default power-up state applied to registers whose `init` is `None`.
@@ -412,6 +413,7 @@ impl Default for FitterOptions {
             open_drain_default: false,
             security: false,
             speed_grade: 10,
+            device_variant: crate::DeviceVariant::As,
             ues_ascii: None,
             optimize_speed: false,
             power_up_reset: None,
