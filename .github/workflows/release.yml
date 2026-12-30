@@ -207,14 +207,25 @@ jobs:
           tar -xzf "dl/x86_64/atf15xx-fitter-${VERSION}-x86_64-unknown-linux-musl.tar.gz" -C dl/x86_64_ext
           tar -xzf "dl/aarch64/atf15xx-fitter-${VERSION}-aarch64-unknown-linux-musl.tar.gz" -C dl/aarch64_ext
 
-          for spec in "amd64:x86_64-unknown-linux-musl:dl/x86_64_ext" "arm64:aarch64-unknown-linux-musl:dl/aarch64_ext"; do
-            IFS=: read -r nfpm_arch triple ext_dir <<< "$spec"
-            export NFPM_ARCH="$nfpm_arch"
-            export NFPM_VERSION="$VERSION"
-            export NFPM_BIN_PATH="${ext_dir}/atf15xx-fitter-${VERSION}-${triple}/atf15xx-fitter"
-            for fmt in deb rpm apk; do
-              nfpm pkg --config packaging/nfpm.yaml --packager "$fmt" --target pkgs/
-            done
+          for spec in "amd64:x86_64:x86_64-unknown-linux-musl:dl/x86_64_ext" "arm64:aarch64:aarch64-unknown-linux-musl:dl/aarch64_ext"; do
+            IFS=: read -r nfpm_arch rpm_arch triple ext_dir <<< "$spec"
+            bin_path="${ext_dir}/atf15xx-fitter-${VERSION}-${triple}/atf15xx-fitter"
+            cfg="/tmp/nfpm-${nfpm_arch}.yaml"
+            python3 - "$cfg" "$nfpm_arch" "$VERSION" "$bin_path" <<'PY'
+          import sys
+          from pathlib import Path
+          cfg, arch, ver, bin_path = sys.argv[1:]
+          text = Path("packaging/nfpm.yaml").read_text()
+          text = (
+              text.replace("${NFPM_ARCH}", arch)
+              .replace("${NFPM_VERSION}", ver)
+              .replace("${NFPM_BIN_PATH}", bin_path)
+          )
+          Path(cfg).write_text(text)
+          PY
+            nfpm pkg --config "$cfg" --packager deb --target "pkgs/atf15xx-fitter_${VERSION}_${nfpm_arch}.deb"
+            nfpm pkg --config "$cfg" --packager rpm --target "pkgs/atf15xx-fitter-${VERSION}-1.${rpm_arch}.rpm"
+            nfpm pkg --config "$cfg" --packager apk --target "pkgs/atf15xx-fitter_${VERSION}_${rpm_arch}.apk"
           done
 
           ls -lh pkgs/
@@ -226,7 +237,7 @@ jobs:
           expected="atf15xx-fitter ${VERSION}"
 
           # Verify arm64 .deb metadata
-          dpkg-deb --info "pkgs/atf15xx-fitter_${VERSION}_arm64.deb" | grep -E "^ Architecture: arm64$"
+          test "$(dpkg-deb --field "pkgs/atf15xx-fitter_${VERSION}_arm64.deb" Architecture)" = "arm64"
 
           # Debian .deb install & execute
           docker run --rm -v "${PWD}/pkgs:/pkgs:ro" debian:stable-slim sh -eu -c '
