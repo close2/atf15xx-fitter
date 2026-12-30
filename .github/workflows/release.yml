@@ -250,9 +250,9 @@ jobs:
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
           '
 
-          # Fedora .rpm install & execute
+          # Fedora .rpm install & execute (RPM 6.0+ requires --nosignature for unsigned local RPMs)
           docker run --rm -v "${PWD}/pkgs:/pkgs:ro" fedora:latest sh -eu -c '
-            rpm -ivh "/pkgs/atf15xx-fitter-'"${VERSION}"'-1.x86_64.rpm"
+            rpm -ivh --nosignature "/pkgs/atf15xx-fitter-'"${VERSION}"'-1.x86_64.rpm"
             out="$(/usr/bin/atf15xx-fitter --version)"
             test "$out" = "'"${expected}"'"
             test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys

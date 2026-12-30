@@ -111,7 +111,7 @@ Linux `.deb`, `.rpm`, and `.apk` packages wrap the static `musl` binaries (`amd6
   ```
 - **Fedora / RHEL / Rocky / AlmaLinux / openSUSE (`.rpm`):**
   ```bash
-  sudo dnf install https://github.com/close2/atf15xx-fitter/releases/download/v1.0.1/atf15xx-fitter-1.0.1-1.x86_64.rpm
+  sudo dnf install --nogpgcheck https://github.com/close2/atf15xx-fitter/releases/download/v1.0.1/atf15xx-fitter-1.0.1-1.x86_64.rpm
   ```
 - **Alpine Linux (`.apk`):**
   ```bash
