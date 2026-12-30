@@ -39,7 +39,7 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 | `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `PLCC84` | `88 MC / 346 PT / 223 UIM` (1326 ms) | `FAIL` (1378 ms) | **`80 MC (-9.1%) / 221 PT (-36.1%) / 137 UIM (-38.6%)`** (3677 ms) |
 | `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `TQFP100` | `FAIL` (671 ms) | `FAIL` (521 ms) | **`80 MC / 200 PT / 164 UIM`** (4060 ms) |
 | `cnt64_ar_ce` (64-bit counter w/ AR & CE) | `PLCC84` | `FAIL` (874 ms) | `FAIL` (824 ms) | **`68 MC / 131 PT / 127 UIM`** (1361 ms) |
-| `shift_alu48` (48-bit shift/counter + `|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (820 ms) | **`54 MC / 196 PT / 121 UIM`** (2762 ms) |
+| `shift_alu48` (48-bit shift/counter + `\|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (820 ms) | **`54 MC / 196 PT / 121 UIM`** (2762 ms) |
 
 ### Speed Optimization Mode (`--optimize-speed` / `-O speed`)
 
@@ -54,7 +54,7 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) at the `-10` 
 | `uart_tx_8n1` (8N1 UART TX + prescaler) | `ATF1502AS` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 100.0 MHz` | `19 MC / 0 FLB / 0 CAS`, `tPD = 10.0 ns`, `Fmax = 100.0 MHz` | Already optimal |
 | `mc1_wide_dec` (11-PT decoder locked to `MC1`) | `ATF1502AS` | `3 MC / 0 FLB / 1 CAS`, `tPD = 18.8 ns` | `3 MC / 0 FLB / 1 CAS`, `tPD = 18.8 ns` | Already optimal |
 | `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `ATF1508AS` | `80 MC / 0 FLB / 4 CAS`, `tPD = 18.8 ns`, `Fmax = 53.2 MHz` | `80 MC / 0 FLB / 4 CAS`, `tPD = 18.8 ns`, `Fmax = 53.2 MHz` | Already optimal |
-| `shift_alu48` (48-bit shift/counter + `|q`) | `ATF1508AS` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | Already optimal |
+| `shift_alu48` (48-bit shift/counter + `\|q`) | `ATF1508AS` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | `54 MC / 0 FLB / 0 CAS`, `tPD = 34.0 ns`, `Fmax = 29.4 MHz` | Already optimal |
 
 Why `atf15xx-fitter` wins on placement quality and fittability:
 - **RTL sharing + 256-variable SOP minimization:** `yosys/synth_atf15xx.ys` preserves Yosys `$alu` resource sharing without requiring an external `abc` binary, while `src/opt` minimizes both polarities, synthesizes `D`/`~D`/`T`/`~T` registers, exploits hardware `PT2`-XOR, and runs CSE plus fixed-point `ΔMC <= 0` node collapsing.
