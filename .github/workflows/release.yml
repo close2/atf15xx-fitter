@@ -377,7 +377,22 @@ jobs:
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates_auth.outputs.token }}
-        run: cargo publish --locked
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="${TAG#v}"
+          HTTP_CODE="$(curl -sSL -o /tmp/crates_ver.json -w '%{http_code}' -A 'atf15xx-fitter-ci/1.0' "https://crates.io/api/v1/crates/atf15xx-fitter/${CARGO_VER}")"
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            if python3 -c 'import json, sys; d = json.load(open("/tmp/crates_ver.json")); sys.exit(0 if d.get("version", {}).get("num") == sys.argv[1] else 1)' "$CARGO_VER"; then
+              rm -f /tmp/crates_ver.json
+              echo "atf15xx-fitter ${CARGO_VER} is already published on crates.io; skipping"
+              exit 0
+            fi
+          elif [[ "$HTTP_CODE" != "404" ]]; then
+            echo "Warning: unexpected HTTP ${HTTP_CODE} from crates.io API; proceeding to cargo publish" >&2
+          fi
+          rm -f /tmp/crates_ver.json
+          cargo publish --locked
 
   publish-aur:
     name: Publish to Arch AUR
@@ -495,8 +510,14 @@ jobs:
           fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_aur
           chmod 600 ~/.ssh/id_aur
+          if ! pub_key="$(ssh-keygen -y -P "" -f ~/.ssh/id_aur 2>&1)"; then
+            echo "AUR_SSH_PRIVATE_KEY failed validation (must be an unencrypted OpenSSH private key):" >&2
+            printf '%s\n' "$pub_key" >&2
+            exit 1
+          fi
+          echo "AUR SSH key fingerprint: $(printf '%s\n' "$pub_key" | ssh-keygen -lf -)"
           ssh-keyscan -t ed25519 aur.archlinux.org > /tmp/aur_known_hosts
           actual_fp="$(ssh-keygen -lf /tmp/aur_known_hosts | awk '{print $2}')"
           expected_fp="SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4"
