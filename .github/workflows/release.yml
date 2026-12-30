@@ -89,12 +89,14 @@ jobs:
           echo "STAGE=atf15xx-fitter-${CARGO_VER}-${TARGET}" >> "$GITHUB_ENV"
 
       - name: Build release binary
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET"
 
       - name: Run release tests
         if: matrix.run_tests
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo test --release --locked --target "$TARGET"
@@ -125,7 +127,7 @@ jobs:
       - name: Package zip archive
         if: matrix.archive == 'zip'
         shell: pwsh
-        run: Compress-Archive -Path "$env:STAGE" -DestinationPath "$env:STAGE.zip" -Force
+        run: Compress-Archive -Path "${env:STAGE}" -DestinationPath "${env:STAGE}.zip" -Force
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
