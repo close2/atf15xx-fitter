@@ -117,11 +117,11 @@ Linux `.deb`, `.rpm`, and `.apk` packages wrap the static `musl` binaries (`amd6
   ```bash
   sudo apk add --allow-untrusted ./atf15xx-fitter_1.0.1_x86_64.apk   # or _aarch64.apk
   ```
-- **Arch Linux (AUR):** *(see [`packaging/README.md`](packaging/README.md) for upstream publishing setup)*
+- **Arch Linux ([AUR](https://aur.archlinux.org/packages/atf15xx-fitter-bin)):**
   ```bash
   paru -S atf15xx-fitter-bin   # or atf15xx-fitter (builds from source)
   ```
-- **Cargo / `cargo-binstall`:** *(once published to crates.io)*
+- **Cargo / `cargo-binstall` ([crates.io](https://crates.io/crates/atf15xx-fitter)):**
   ```bash
   cargo binstall atf15xx-fitter   # or: cargo install atf15xx-fitter --locked
   ```
