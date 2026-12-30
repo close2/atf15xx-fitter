@@ -233,10 +233,17 @@ fn legalize_locked_cascades(
 
         if let Some(reg_idx) = ir.outputs[oidx].direct_reg {
             let reg = &ir.registers[reg_idx];
+            let primary_in_mask = ir
+                .inputs
+                .iter()
+                .fold(VarMask::ZERO, |mut m, &(_, s)| {
+                    m.set(s, true);
+                    m
+                });
             let clk_can_use_gclk =
                 if reg.clk.cubes.len() == 1 && reg.clk.cubes[0].literal_count() == 1 {
                     if let Some(sig_id) = reg.clk.cubes[0].used_vars_mask().first_var() {
-                        if ir.signals[sig_id].kind == SignalKind::InputPad {
+                        if primary_in_mask.contains(sig_id) {
                             let clk3 = db.specials.get("CLK3").map(|s| s.as_str());
                             match ir
                                 .pin_constraints
@@ -255,28 +262,29 @@ fn legalize_locked_cascades(
                 } else {
                     false
                 };
-            let folded_ce_data = if !clk_can_use_gclk {
+            let folded_ce_data = if !clk_can_use_gclk && reg.kind != StorageKind::Latch {
                 if let Some(ref ce_s) = reg.ce {
                     if ce_s.is_zero() {
                         Some(match reg.kind {
                             StorageKind::Tff => Sop::zero(),
-                            StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                            StorageKind::Dff => Sop::var(reg.signal, true),
+                            StorageKind::Latch => unreachable!(),
                         })
                     } else if ce_s.is_one() {
                         None
                     } else {
                         let q = Sop::var(reg.signal, true);
-                        let folded = match reg.kind {
+                        match reg.kind {
                             StorageKind::Tff => crate::opt::try_and_sop(ce_s, &reg.data).ok(),
-                            StorageKind::Dff | StorageKind::Latch => {
+                            StorageKind::Dff => {
                                 crate::opt::try_complement_sop(ce_s).ok().and_then(|nce| {
                                     let t1 = crate::opt::try_and_sop(ce_s, &reg.data).ok()?;
                                     let t2 = crate::opt::try_and_sop(&nce, &q).ok()?;
                                     Some(crate::opt::minimize_sop(&crate::opt::or_sop(&t1, &t2)))
                                 })
                             }
-                        };
-                        folded
+                            StorageKind::Latch => unreachable!(),
+                        }
                     }
                 } else {
                     None
@@ -629,14 +637,19 @@ pub fn fit_design(
         }
     }
 
-    // 2. Assign unconstrained high-fanout clock / reset / OE inputs to dedicated pads (C1, C2, CLK3, R, E1)
+    // 2. Assign unconstrained high-fanout clock / reset / OE primary inputs (never bidir `$pad` signals!)
+    //    to dedicated pads (C1, C2, CLK3, R, E1).
+    let primary_input_sigs: VarMask = ir.inputs.iter().fold(VarMask::ZERO, |mut m, &(_, s)| {
+        m.set(s, true);
+        m
+    });
     let single_input_lit = |sop: &Sop| -> Option<(usize, bool)> {
         if sop.cubes.len() != 1 || sop.cubes[0].literal_count() != 1 {
             return None;
         }
         let c = sop.cubes[0];
         let sig_id = c.used_vars_mask().first_var()?;
-        if ir.signals[sig_id].kind != SignalKind::InputPad {
+        if !primary_input_sigs.contains(sig_id) {
             return None;
         }
         let pol = !(c.pos & VarMask::bit(sig_id)).is_empty();

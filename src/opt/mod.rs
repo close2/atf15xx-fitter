@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::ir::{CpldIr, Cube, IrNode, IrRegister, MAX_SIGNALS, SignalKind, Sop, StorageKind, VarMask};
 
 const MAX_SOP_WORK_BUDGET: usize = 32_768;
-const MAX_SOP_CUBE_CAP: usize = 4_096;
+pub(crate) const MAX_SOP_CUBE_CAP: usize = 4_096;
 const MAX_TAUTOLOGY_BUDGET: usize = 16_384;
 
 /// Logical OR of two SOP covers with single-cube containment cleanup.
@@ -17,6 +17,30 @@ pub fn or_sop(a: &Sop, b: &Sop) -> Sop {
     Sop {
         cubes: absorb_cubes(cubes),
     }
+}
+
+/// Bounded logical OR of two SOP covers enforcing `MAX_SOP_CUBE_CAP`.
+pub fn try_or_sop(a: &Sop, b: &Sop) -> Result<Sop, String> {
+    if a.cubes.len() > MAX_SOP_CUBE_CAP {
+        return Err(format!(
+            "SOP disjunction exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+            a.cubes.len()
+        ));
+    }
+    if b.cubes.len() > MAX_SOP_CUBE_CAP {
+        return Err(format!(
+            "SOP disjunction exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+            b.cubes.len()
+        ));
+    }
+    let res = or_sop(a, b);
+    if res.cubes.len() > MAX_SOP_CUBE_CAP {
+        return Err(format!(
+            "SOP disjunction exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+            res.cubes.len()
+        ));
+    }
+    Ok(res)
 }
 
 /// Bounded logical AND of two SOP covers via pairwise cube intersection + containment cleanup.
@@ -84,7 +108,7 @@ pub fn try_xor_sop(a: &Sop, b: &Sop) -> Result<Sop, String> {
     let nb = try_complement_sop(b)?;
     let t1 = try_and_sop(a, &nb)?;
     let t2 = try_and_sop(&na, b)?;
-    Ok(minimize_sop(&or_sop(&t1, &t2)))
+    Ok(minimize_sop(&try_or_sop(&t1, &t2)?))
 }
 
 /// Logical XOR of two SOP covers (`A ^ B = (A & ~B) | (~A & B)`).
@@ -305,7 +329,13 @@ pub fn absorb_cubes(mut cubes: Vec<Cube>) -> Vec<Cube> {
 
 fn absorb_and_merge_d1(cubes: Vec<Cube>) -> Vec<Cube> {
     let mut cur = absorb_cubes(cubes);
+    if cur.len() > 256 {
+        return cur;
+    }
     loop {
+        if cur.len() > 256 {
+            break;
+        }
         let mut additions = Vec::new();
         for i in 0..cur.len() {
             for j in (i + 1)..cur.len() {
@@ -623,7 +653,7 @@ fn try_substitute_var_in_sop(
     if (sop.used_vars_mask() & bit).is_empty() {
         return Ok(sop.clone());
     }
-    let mut accum = Sop::zero();
+    let mut cubes: Vec<Cube> = Vec::new();
     for c in &sop.cubes {
         if !(c.pos & bit).is_empty() {
             let rest = Sop {
@@ -632,7 +662,7 @@ fn try_substitute_var_in_sop(
                     neg: c.neg,
                 }],
             };
-            accum = or_sop(&accum, &try_and_sop(&rest, replacement)?);
+            cubes.extend(try_and_sop(&rest, replacement)?.cubes);
         } else if !(c.neg & bit).is_empty() {
             let rest = Sop {
                 cubes: vec![Cube {
@@ -640,15 +670,22 @@ fn try_substitute_var_in_sop(
                     neg: c.neg & !bit,
                 }],
             };
-            accum = or_sop(&accum, &try_and_sop(&rest, neg_replacement)?);
+            cubes.extend(try_and_sop(&rest, neg_replacement)?.cubes);
         } else {
-            accum = or_sop(&accum, &Sop { cubes: vec![*c] });
+            cubes.push(*c);
         }
-        if accum.cubes.len() > MAX_SOP_CUBE_CAP {
-            return Err("SOP substitution exceeded cube limit".to_string());
+        if cubes.len() > MAX_SOP_CUBE_CAP * 4 {
+            cubes = absorb_cubes(cubes);
+            if cubes.len() > MAX_SOP_CUBE_CAP {
+                return Err("SOP substitution exceeded cube limit".to_string());
+            }
         }
     }
-    Ok(minimize_sop(&accum))
+    cubes = absorb_cubes(cubes);
+    if cubes.len() > MAX_SOP_CUBE_CAP {
+        return Err("SOP substitution exceeded cube limit".to_string());
+    }
+    Ok(minimize_sop(&Sop { cubes }))
 }
 
 fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replacement: &Sop) -> Sop {
@@ -656,15 +693,20 @@ fn substitute_var_in_sop(sop: &Sop, var: usize, replacement: &Sop, neg_replaceme
         .expect("substitute_var_in_sop exceeded cube/work budget")
 }
 
-fn fold_zero_ce(reg: &mut IrRegister) {
+fn fold_zero_ce(reg: &mut IrRegister) -> Result<(), String> {
     if reg.ce.as_ref().map(|c| c.is_zero()).unwrap_or(false) {
+        if reg.kind == StorageKind::Latch {
+            return Err("transparent latch with constant-0 enable is not supported".to_string());
+        }
         reg.data = match reg.kind {
             StorageKind::Tff => Sop::zero(),
-            StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+            StorageKind::Dff => Sop::var(reg.signal, true),
+            StorageKind::Latch => unreachable!(),
         };
         reg.ce = None;
         reg.fast_input_pad = None;
     }
+    Ok(())
 }
 
 /// Optimize `CpldIr` in-place:
@@ -693,7 +735,7 @@ pub fn optimize_ir_with_init(
                 reg.ce = None;
             }
         }
-        fold_zero_ce(reg);
+        fold_zero_ce(reg)?;
         if let Some(ref mut ar) = reg.ar {
             *ar = minimize_sop(ar);
             if ar.is_zero() {
@@ -1196,23 +1238,27 @@ pub fn optimize_ir_with_init(
     };
 
     for reg in &mut ir.registers {
-        fold_zero_ce(reg);
+        fold_zero_ce(reg)?;
         if let Some(ref ce) = reg.ce.clone() {
             if ce.is_one() {
                 reg.ce = None;
             } else if ce.cubes.len() > 1 {
-                // Fold multi-cube CE into data: for TFF `T' = CE & T`, for DFF `D' = (CE & D) | (~CE & Q)`
+                // Legalize multi-cube CE: for Latch gate `clk' = clk & ce` (avoids unstable `D = Q`
+                // transparent self-loop); for TFF `T' = CE & T`; for DFF `D' = (CE & D) | (~CE & Q)`.
                 match reg.kind {
+                    StorageKind::Latch => {
+                        reg.clk = minimize_sop(&try_and_sop(&reg.clk, ce)?);
+                    }
                     StorageKind::Tff => {
                         reg.data = minimize_sop(&try_and_sop(ce, &reg.data)?);
                     }
-                    StorageKind::Dff | StorageKind::Latch => {
+                    StorageKind::Dff => {
                         let q = Sop::var(reg.signal, true);
                         let nce = try_complement_sop(ce)?;
-                        reg.data = minimize_sop(&or_sop(
+                        reg.data = minimize_sop(&try_or_sop(
                             &try_and_sop(ce, &reg.data)?,
                             &try_and_sop(&nce, &q)?,
-                        ));
+                        )?);
                     }
                 }
                 reg.ce = None;
@@ -1258,7 +1304,9 @@ pub fn optimize_ir_with_init(
 
     for out in &mut ir.outputs {
         if let Some(ref oe) = out.oe.clone() {
-            if oe.cubes.len() > 1 {
+            if oe.is_one() {
+                out.oe = None;
+            } else if oe.cubes.len() > 1 {
                 out.oe = Some(alloc_helper(
                     &mut ir.signals,
                     &mut ir.signal_by_name,
@@ -2119,7 +2167,10 @@ pub fn flatten_critical_paths_for_speed_with_init(
                         reg.ce = None;
                     }
                 }
-                fold_zero_ce(reg);
+                if fold_zero_ce(reg).is_err() {
+                    ok = false;
+                    break;
+                }
                 if let Some(ref mut ar) = reg.ar {
                     *ar = substitute_var_in_sop(ar, sig, &expr, &neg_expr);
                     if ar.is_zero() {
@@ -2132,6 +2183,9 @@ pub fn flatten_critical_paths_for_speed_with_init(
                         reg.ap = None;
                     }
                 }
+            }
+            if !ok {
+                continue;
             }
             for out in &mut cand_ir.outputs {
                 if out.direct_reg.is_none() {

@@ -1489,3 +1489,597 @@ fn multibit_logic_ops_tribuf_disabled_direct_reg_and_validation() {
     assert!(svf.contains("// ok\n// badline\n// next\n"));
 }
 
+#[test]
+fn round4_inout_aliasing_pad_gclk_latch_ce_and_strict_json_validation() {
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    // 1a. `output` aliased to an undriven `inout` net mirrors `io$pad` without stealing bidir_fb.
+    let inout_undriven_alias = r#"{
+      "modules": {
+        "m": {
+          "ports": {
+            "io":  { "direction": "inout",  "bits": [2] },
+            "obs": { "direction": "output", "bits": [2] }
+          },
+          "cells": {}
+        }
+      }
+    }"#;
+    let ir_u = parse_yosys_json(inout_undriven_alias, None).expect("undriven inout alias");
+    let io_u = ir_u.outputs.iter().find(|o| o.name == "io").unwrap();
+    let obs_u = ir_u.outputs.iter().find(|o| o.name == "obs").unwrap();
+    let io_pad_sig = ir_u.signal_by_name["io$pad"];
+    assert_eq!(io_u.bidir_feedback_sig, Some(io_pad_sig));
+    assert_eq!(io_u.oe, Some(Sop::zero()));
+    assert_eq!(obs_u.bidir_feedback_sig, None);
+    assert_eq!(obs_u.oe, None);
+    assert_eq!(obs_u.data, Sop::var(io_pad_sig, true));
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_u, &FitterOptions::default())
+        .expect("undriven inout alias compiles");
+
+    // 1b. `output` aliased to a $_TBUF_-driven `inout` net mirrors `io$pad` without stealing tbuf/bidir_fb.
+    let inout_tbuf_alias = r#"{
+      "modules": {
+        "m": {
+          "ports": {
+            "a":   { "direction": "input",  "bits": [2] },
+            "en":  { "direction": "input",  "bits": [3] },
+            "io":  { "direction": "inout",  "bits": [4] },
+            "obs": { "direction": "output", "bits": [4] }
+          },
+          "cells": {
+            "tb": { "type": "$_TBUF_", "connections": { "A": [2], "E": [3], "Y": [4] } }
+          }
+        }
+      }
+    }"#;
+    let ir_t = parse_yosys_json(inout_tbuf_alias, None).expect("tbuf inout alias");
+    let io_t = ir_t.outputs.iter().find(|o| o.name == "io").unwrap();
+    let obs_t = ir_t.outputs.iter().find(|o| o.name == "obs").unwrap();
+    let io_t_sig = ir_t.signal_by_name["io$pad"];
+    assert_eq!(io_t.bidir_feedback_sig, Some(io_t_sig));
+    assert_eq!(io_t.oe, Some(Sop::var(ir_t.signal_by_name["en"], true)));
+    assert_eq!(io_t.data, Sop::var(ir_t.signal_by_name["a"], true));
+    assert_eq!(obs_t.bidir_feedback_sig, None);
+    assert_eq!(obs_t.oe, None);
+    assert_eq!(obs_t.data, Sop::var(io_t_sig, true));
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_t, &FitterOptions::default())
+        .expect("tbuf inout alias compiles");
+
+    // 1c. `inout` shorted to primary `input` drives the input value permanently.
+    let inout_in_short = r#"{
+      "modules": {
+        "m": {
+          "ports": {
+            "inp": { "direction": "input", "bits": [2] },
+            "io":  { "direction": "inout", "bits": [2] }
+          },
+          "cells": {}
+        }
+      }
+    }"#;
+    let ir_s = parse_yosys_json(inout_in_short, None).expect("inout shorted to input");
+    let io_s = ir_s.outputs.iter().find(|o| o.name == "io").unwrap();
+    assert_eq!(io_s.bidir_feedback_sig, None);
+    assert_eq!(io_s.oe, None);
+    assert_eq!(io_s.data, Sop::var(ir_s.signal_by_name["inp"], true));
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_s, &FitterOptions::default())
+        .expect("inout shorted to input compiles");
+
+    // 1d. Two `inout` ports shorted to the same net must be rejected.
+    let two_inouts = r#"{
+      "modules": {
+        "m": {
+          "ports": {
+            "io1": { "direction": "inout", "bits": [2] },
+            "io2": { "direction": "inout", "bits": [2] }
+          },
+          "cells": {}
+        }
+      }
+    }"#;
+    assert!(parse_yosys_json(two_inouts, None).is_err());
+
+    // 2. `inout` pad driving register clk/ar and output oe must NOT be promoted to dedicated input pads.
+    let mut ir_io_ctrl = CpldIr::new("io_pad_ctrl");
+    let d_in = ir_io_ctrl.intern_signal("d_in", SignalKind::InputPad).unwrap();
+    ir_io_ctrl.inputs.push(("d_in".to_string(), d_in));
+    let io_fb = ir_io_ctrl.intern_signal("io$pad", SignalKind::InputPad).unwrap();
+    ir_io_ctrl.outputs.push(IrOutput {
+        name: "io".to_string(),
+        data: Sop::var(d_in, true),
+        direct_reg: None,
+        oe: Some(Sop::var(d_in, false)),
+        bidir_feedback_sig: Some(io_fb),
+        open_drain: false,
+        fast_slew: true,
+    });
+    let q_ctrl = ir_io_ctrl.intern_signal("q_ctrl", SignalKind::Register).unwrap();
+    ir_io_ctrl.registers.push(IrRegister {
+        signal: q_ctrl,
+        kind: StorageKind::Dff,
+        data: Sop::var(d_in, true),
+        clk: Sop::var(io_fb, true),
+        ce: None,
+        ar: Some(Sop::var(io_fb, false)),
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir_io_ctrl.outputs.push(IrOutput {
+        name: "q_ctrl".to_string(),
+        data: Sop::var(q_ctrl, true),
+        direct_reg: Some(0),
+        oe: Some(Sop::var(io_fb, true)),
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    let res_io = compile_design(
+        DeviceFamily::Atf1502As,
+        "PLCC44",
+        ir_io_ctrl,
+        &FitterOptions::default(),
+    )
+    .expect("inout pad driving clk/ar/oe must compile cleanly without stealing global pads");
+    assert!(!res_io.fit.input_pads.contains_key("io$pad"));
+    let db = ChipDb::get(DeviceFamily::Atf1502As).unwrap();
+    let global_pads = ["C1", "C2", "CLK3", "R", "E1"];
+    for pad in res_io.fit.input_pads.values() {
+        assert!(
+            !global_pads.iter().any(|k| db.specials.get(*k).map(String::as_str) == Some(pad.as_str())),
+            "unexpected global pad assignment: {pad}"
+        );
+    }
+
+    // 3a. Transparent latch with multi-cube CE gates `clk' = clk & ce` and verifies without D=Q self-loop.
+    let mut ir_latch = CpldIr::new("latch_multicube_ce");
+    let en = ir_latch.intern_signal("en", SignalKind::InputPad).unwrap();
+    let ce0 = ir_latch.intern_signal("ce0", SignalKind::InputPad).unwrap();
+    let ce1 = ir_latch.intern_signal("ce1", SignalKind::InputPad).unwrap();
+    let d = ir_latch.intern_signal("d", SignalKind::InputPad).unwrap();
+    for (n, s) in [("en", en), ("ce0", ce0), ("ce1", ce1), ("d", d)] {
+        ir_latch.inputs.push((n.to_string(), s));
+    }
+    let lq = ir_latch.intern_signal("lq", SignalKind::Register).unwrap();
+    let ce_or = Sop {
+        cubes: vec![
+            Cube::tautology().with_lit(ce0, true),
+            Cube::tautology().with_lit(ce1, true),
+        ],
+    };
+    ir_latch.registers.push(IrRegister {
+        signal: lq,
+        kind: StorageKind::Latch,
+        data: Sop::var(d, true),
+        clk: Sop::var(en, true),
+        ce: Some(ce_or),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir_latch.outputs.push(IrOutput {
+        name: "lq".to_string(),
+        data: Sop::var(lq, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_latch, &FitterOptions::default())
+        .expect("latch with multi-cube CE must gate clk and verify");
+
+    // 3b. Transparent latch with constant-0 CE is rejected cleanly.
+    let mut ir_latch0 = CpldIr::new("latch_zero_ce");
+    let en0 = ir_latch0.intern_signal("en", SignalKind::InputPad).unwrap();
+    let d0 = ir_latch0.intern_signal("d", SignalKind::InputPad).unwrap();
+    ir_latch0.inputs.push(("en".to_string(), en0));
+    ir_latch0.inputs.push(("d".to_string(), d0));
+    let lq0 = ir_latch0.intern_signal("lq", SignalKind::Register).unwrap();
+    ir_latch0.registers.push(IrRegister {
+        signal: lq0,
+        kind: StorageKind::Latch,
+        data: Sop::var(d0, true),
+        clk: Sop::var(en0, true),
+        ce: Some(Sop::zero()),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir_latch0.outputs.push(IrOutput {
+        name: "lq".to_string(),
+        data: Sop::var(lq0, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    assert!(compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_latch0, &FitterOptions::default()).is_err());
+
+    // 4. Strict $_SDFF*, $_DFFE_* missing C, invalid/>64-bit $sop WIDTH, and duplicate non-tristate drivers.
+    for bad_ty in ["$_SDFFE_PP0_", "$_SDFF_PP0N_", "$_SDFF_PP0_EXTRA"] {
+        let j = format!(
+            r#"{{"modules":{{"m":{{"ports":{{"c":{{"direction":"input","bits":[2]}},"d":{{"direction":"input","bits":[3]}},"r":{{"direction":"input","bits":[4]}},"e":{{"direction":"input","bits":[5]}},"q":{{"direction":"output","bits":[6]}}}},"cells":{{"f":{{"type":"{bad_ty}","connections":{{"C":[2],"D":[3],"R":[4],"E":[5],"Q":[6]}}}}}}}}}}"#
+        );
+        assert!(parse_yosys_json(&j, None).is_err(), "{bad_ty} must be rejected");
+    }
+    let dffe_no_c = r#"{"modules":{"m":{"ports":{"e":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]}},"cells":{"f":{"type":"$_DFFE_PP_","connections":{"E":[2],"D":[3],"Q":[4]}}}}}}"#;
+    assert!(parse_yosys_json(dffe_no_c, None).is_err());
+
+    let sop_bad_w = r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"y":{"direction":"output","bits":[3]}},"cells":{"s":{"type":"$sop","parameters":{"WIDTH":"abc","DEPTH":1,"TABLE":"11"},"connections":{"A":[2],"Y":[3]}}}}}}"#;
+    assert!(parse_yosys_json(sop_bad_w, None).is_err());
+    let sop_wide_w = format!(
+        r#"{{"modules":{{"m":{{"ports":{{"a":{{"direction":"input","bits":[2]}},"y":{{"direction":"output","bits":[3]}}}},"cells":{{"s":{{"type":"$sop","parameters":{{"WIDTH":"{}","DEPTH":1,"TABLE":"11"}},"connections":{{"A":[2],"Y":[3]}}}}}}}}}}"#,
+        "1".repeat(65)
+    );
+    assert!(parse_yosys_json(&sop_wide_w, None).is_err());
+
+    let dup_comb = r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"b":{"direction":"input","bits":[3]},"y":{"direction":"output","bits":[4]}},"cells":{"g1":{"type":"$_AND_","connections":{"A":[2],"B":[3],"Y":[4]}},"g2":{"type":"$_OR_","connections":{"A":[2],"B":[3],"Y":[4]}}}}}}"#;
+    assert!(parse_yosys_json(dup_comb, None).is_err());
+    let dup_seq_comb = r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]}},"cells":{"f":{"type":"$_DFF_P_","connections":{"C":[2],"D":[3],"Q":[4]}},"g":{"type":"$_NOT_","connections":{"A":[3],"Y":[4]}}}}}}"#;
+    assert!(parse_yosys_json(dup_seq_comb, None).is_err());
+}
+
+#[test]
+fn round5_driver_conflicts_name_collisions_oe_opt_dos_and_latch_guards() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+    use atf15xx_fitter::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+    use atf15xx_fitter::opt::flatten_critical_paths_for_speed_with_init;
+    use atf15xx_fitter::pack::pack_design;
+    use atf15xx_fitter::verify::equiv::verify_fitted_bitstream;
+
+    // H1: comb+tbuf, seq+tbuf, input driven by cell, and duplicate input ports on same net.
+    let h1_cases = [
+        ("comb+tbuf", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"e":{"direction":"input","bits":[3]},"y":{"direction":"output","bits":[4]}},"cells":{"g":{"type":"$_NOT_","connections":{"A":[2],"Y":[4]}},"t":{"type":"$_TBUF_","connections":{"A":[2],"E":[3],"Y":[4]}}}}}}"#),
+        ("seq+tbuf", r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"e":{"direction":"input","bits":[4]},"y":{"direction":"output","bits":[5]}},"cells":{"f":{"type":"$_DFF_P_","connections":{"C":[2],"D":[3],"Q":[5]}},"t":{"type":"$_TBUF_","connections":{"A":[3],"E":[4],"Y":[5]}}}}}}"#),
+        ("input+comb", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"y":{"direction":"output","bits":[3]}},"cells":{"g":{"type":"$_NOT_","connections":{"A":[2],"Y":[2]}},"h":{"type":"$_BUF_","connections":{"A":[2],"Y":[3]}}}}}}"#),
+        ("input+seq", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"c":{"direction":"input","bits":[3]}},"cells":{"f":{"type":"$_DFF_P_","connections":{"C":[3],"D":[2],"Q":[2]}}}}}}"#),
+        ("input+tbuf", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"e":{"direction":"input","bits":[3]},"y":{"direction":"output","bits":[2]}},"cells":{"t":{"type":"$_TBUF_","connections":{"A":[3],"E":[3],"Y":[2]}}}}}}"#),
+        ("dup_input_net", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2]},"b":{"direction":"input","bits":[2]},"y":{"direction":"output","bits":[3]}},"cells":{"g":{"type":"$_BUF_","connections":{"A":[2],"Y":[3]}}}}}}"#),
+        ("bus_scalar_dup_name", r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":[2,3]},"a[0]":{"direction":"input","bits":[4]},"y":{"direction":"output","bits":[5]}},"cells":{"g":{"type":"$_AND_","connections":{"A":[2],"B":[4],"Y":[5]}}}}}}"#),
+        ("const_inout", r#"{"modules":{"m":{"ports":{"io":{"direction":"inout","bits":["0"]}},"cells":{}}}}"#),
+        ("dff_no_trailing_underscore", r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]}},"cells":{"f":{"type":"$_DFF_P","connections":{"C":[2],"D":[3],"Q":[4]}}}}}}"#),
+        ("dff_extra_underscores", r#"{"modules":{"m":{"ports":{"c":{"direction":"input","bits":[2]},"d":{"direction":"input","bits":[3]},"q":{"direction":"output","bits":[4]}},"cells":{"f":{"type":"$_DFF_P___","connections":{"C":[2],"D":[3],"Q":[4]}}}}}}"#),
+    ];
+    for (label, json) in h1_cases {
+        assert!(parse_yosys_json(json, None).is_err(), "{label} must be rejected");
+    }
+
+    // H2a: `inout io` alongside literal primary `input "io$pad"` keeps distinct signal IDs.
+    let h2_json = r#"{
+      "modules": {
+        "m": {
+          "ports": {
+            "io":     { "direction": "inout",  "bits": [2] },
+            "io$pad": { "direction": "input",  "bits": [3] },
+            "en":     { "direction": "input",  "bits": [4] },
+            "y":      { "direction": "output", "bits": [5] }
+          },
+          "cells": {
+            "tb": { "type": "$_TBUF_", "connections": { "A": [3], "E": [4], "Y": [2] } },
+            "g":  { "type": "$_AND_",  "connections": { "A": [2], "B": [3], "Y": [5] } }
+          }
+        }
+      }
+    }"#;
+    let ir_h2 = parse_yosys_json(h2_json, None).expect("inout + literal io$pad must parse");
+    let lit_sig = ir_h2.inputs.iter().find(|(n, _)| n == "io$pad").unwrap().1;
+    let io_fb = ir_h2
+        .outputs
+        .iter()
+        .find(|o| o.name == "io")
+        .unwrap()
+        .bidir_feedback_sig
+        .unwrap();
+    assert_ne!(lit_sig, io_fb, "synthetic $pad must never alias primary input 'io$pad'");
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_h2, &FitterOptions::default())
+        .expect("inout + literal io$pad compiles and verifies");
+
+    // H2b: .tt2 `.ilb` with both `io.PIN` and literal `io$pad` keeps distinct signal IDs.
+    let pla_h2 = ".i 2\n.o 2\n.ilb io.PIN io$pad\n.ob io io.OE\n10 10\n01 01\n.e\n";
+    let ir_pla_h2 = parse_pla_tt2(pla_h2, "pla_h2").expect("tt2 io.PIN + io$pad parses");
+    let p_lit = ir_pla_h2.inputs.iter().find(|(n, _)| n == "io$pad").unwrap().1;
+    let p_fb = ir_pla_h2
+        .outputs
+        .iter()
+        .find(|o| o.name == "io")
+        .unwrap()
+        .bidir_feedback_sig
+        .unwrap();
+    assert_ne!(p_lit, p_fb);
+
+    // M1: Output whose non-zero OE simplifies algebraically to 0 during opt still verifies.
+    let mut ir_m1 = CpldIr::new("oe_simplifies_to_zero");
+    let a = ir_m1.intern_signal("a", SignalKind::InputPad).unwrap();
+    let b = ir_m1.intern_signal("b", SignalKind::InputPad).unwrap();
+    let c = ir_m1.intern_signal("c", SignalKind::InputPad).unwrap();
+    let d = ir_m1.intern_signal("d", SignalKind::InputPad).unwrap();
+    let e = ir_m1.intern_signal("e", SignalKind::InputPad).unwrap();
+    let f = ir_m1.intern_signal("f", SignalKind::InputPad).unwrap();
+    for (n, s) in [("a", a), ("b", b), ("c", c), ("d", d), ("e", e), ("f", f)] {
+        ir_m1.inputs.push((n.to_string(), s));
+    }
+    let n0 = ir_m1.intern_signal("n0", SignalKind::CombNode).unwrap();
+    ir_m1.nodes.push(IrNode {
+        signal: n0,
+        expr: Sop {
+            cubes: vec![
+                Cube::tautology().with_lit(a, true).with_lit(b, true),
+                Cube::tautology().with_lit(c, true).with_lit(d, true),
+                Cube::tautology().with_lit(e, true).with_lit(f, true),
+            ],
+        },
+    });
+    ir_m1.outputs.push(IrOutput {
+        name: "y".to_string(),
+        data: Sop::var(a, true),
+        direct_reg: None,
+        oe: Some(Sop {
+            cubes: vec![Cube::tautology()
+                .with_lit(n0, false)
+                .with_lit(a, true)
+                .with_lit(b, true)],
+        }),
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    compile_design(
+        DeviceFamily::Atf1502As,
+        "PLCC44",
+        ir_m1.clone(),
+        &FitterOptions::default(),
+    )
+    .expect("oe simplifying to 0 must verify under default options");
+    let mut od_opts = FitterOptions::default();
+    od_opts.open_drain_default = true;
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_m1, &od_opts)
+        .expect("oe simplifying to 0 must verify under open_drain_default");
+
+    // M2: Oversized $sop (> 4096 distinct minterms) and oversized .pla fail fast.
+    let mut table = String::with_capacity(4100 * 13 * 2);
+    for m in (0..4100usize).rev() {
+        for bit in (0..13).rev() {
+            table.push_str(if (m >> bit) & 1 == 1 { "10" } else { "01" });
+        }
+    }
+    let big_sop = format!(
+        r#"{{"modules":{{"m":{{"ports":{{"a":{{"direction":"input","bits":[2,3,4,5,6,7,8,9,10,11,12,13,14]}},"y":{{"direction":"output","bits":[15]}}}},"cells":{{"s":{{"type":"$sop","parameters":{{"WIDTH":13,"DEPTH":4100,"TABLE":"{table}"}},"connections":{{"A":[2,3,4,5,6,7,8,9,10,11,12,13,14],"Y":[15]}}}}}}}}}}"#
+    );
+    assert!(parse_yosys_json(&big_sop, None).is_err());
+
+    let mut huge_pla = format!(
+        ".i 1\n.o 1024\n.ilb a\n.ob {}\n",
+        (0..1024).map(|k| format!("y{k}")).collect::<Vec<_>>().join(" ")
+    );
+    let zeros = "0".repeat(1024);
+    for _ in 0..1025 {
+        huge_pla.push('1');
+        huge_pla.push(' ');
+        huge_pla.push_str(&zeros);
+        huge_pla.push('\n');
+    }
+    huge_pla.push_str(".e\n");
+    assert!(parse_pla_tt2(&huge_pla, "huge_pla").is_err());
+
+    // L3: Combinational cycle in .pla/.tt2 rejected.
+    assert!(parse_pla_tt2(".i 1\n.o 1\n.ilb a.FB\n.ob a\n1 1\n.e\n", "cyc").is_err());
+
+    // I1a: speed flattening rolls back cleanly when collapsing a node zeroes a Latch's CE.
+    let mut ir_flat = CpldIr::new("latch_ce_zero_rollback");
+    let la = ir_flat.intern_signal("a", SignalKind::InputPad).unwrap();
+    let lb = ir_flat.intern_signal("b", SignalKind::InputPad).unwrap();
+    let len = ir_flat.intern_signal("en", SignalKind::InputPad).unwrap();
+    let ld = ir_flat.intern_signal("d", SignalKind::InputPad).unwrap();
+    for (n, s) in [("a", la), ("b", lb), ("en", len), ("d", ld)] {
+        ir_flat.inputs.push((n.to_string(), s));
+    }
+    let ln = ir_flat.intern_signal("n", SignalKind::CombNode).unwrap();
+    ir_flat.nodes.push(IrNode {
+        signal: ln,
+        expr: Sop {
+            cubes: vec![Cube::tautology().with_lit(la, true).with_lit(lb, true)],
+        },
+    });
+    let lq = ir_flat.intern_signal("lq", SignalKind::Register).unwrap();
+    ir_flat.registers.push(IrRegister {
+        signal: lq,
+        kind: StorageKind::Latch,
+        data: Sop::var(ld, true),
+        clk: Sop::var(len, true),
+        ce: Some(Sop {
+            cubes: vec![Cube::tautology().with_lit(la, false).with_lit(ln, true)],
+        }),
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir_flat.outputs.push(IrOutput {
+        name: "lq".to_string(),
+        data: Sop::var(lq, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    flatten_critical_paths_for_speed_with_init(&mut ir_flat, 32, &BTreeMap::new(), None)
+        .expect("flatten must roll back instead of erroring or corrupting latch");
+    assert_eq!(ir_flat.nodes.len(), 1, "node 'n' must remain after rollback");
+
+    // I1b: pack_design rejects Latch with single-cube CE + non-GCLK clock.
+    assert!(pack_design(&ir_flat, 32, &BTreeSet::new(), None, None, true).is_err());
+
+    // I1c: verify_fitted_bitstream rejects a Latch bitstream behaving as a D=Q self-loop.
+    let mut ir_lv = CpldIr::new("latch_verify");
+    let en_v = ir_lv.intern_signal("en", SignalKind::InputPad).unwrap();
+    let d_v = ir_lv.intern_signal("d", SignalKind::InputPad).unwrap();
+    ir_lv.inputs.push(("en".to_string(), en_v));
+    ir_lv.inputs.push(("d".to_string(), d_v));
+    let q_v = ir_lv.intern_signal("q", SignalKind::Register).unwrap();
+    ir_lv.registers.push(IrRegister {
+        signal: q_v,
+        kind: StorageKind::Latch,
+        data: Sop::var(q_v, true),
+        clk: Sop::var(en_v, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir_lv.outputs.push(IrOutput {
+        name: "q".to_string(),
+        data: Sop::var(q_v, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    let self_loop_res =
+        compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_lv.clone(), &FitterOptions::default())
+            .expect("self-loop latch baseline compiles for verifier test");
+    ir_lv.registers[0].data = Sop::var(d_v, true);
+    let db = ChipDb::get(DeviceFamily::Atf1502As).unwrap();
+    assert!(
+        verify_fitted_bitstream(
+            db,
+            &ir_lv,
+            &self_loop_res.fit,
+            &self_loop_res.fit.fuses,
+            &FitterOptions::default(),
+        )
+        .is_err(),
+        "verifier must reject latch D=Q self-loop bitstream"
+    );
+}
+
+#[test]
+fn round6_pla_bidir_dedup_role_conflicts_bounded_or_and_sop_cap() {
+    use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+
+    // [H1] Duplicate bidir .ilb columns (`io` and `io.PIN`) must share one `$pad` signal ID.
+    let pla_dup_bidir = "\
+.i 3
+.o 3
+.ilb en io io.PIN
+.ob io io.OE y
+1-- 100
+1-- 010
+-1- 001
+--1 001
+.e
+";
+    let ir_dup = parse_pla_tt2(pla_dup_bidir, "dup_bidir")
+        .expect("duplicate bidir .ilb columns should share one $pad signal");
+    let io_fb = ir_dup
+        .outputs
+        .iter()
+        .find(|o| o.name == "io")
+        .unwrap()
+        .bidir_feedback_sig
+        .unwrap();
+    let y_out = ir_dup.outputs.iter().find(|o| o.name == "y").unwrap();
+    assert_eq!(y_out.data.used_vars_mask().count_ones(), 1);
+    assert!(y_out.data.used_vars_mask().contains(io_fb));
+    compile_design(DeviceFamily::Atf1502As, "PLCC44", ir_dup, &FitterOptions::default())
+        .expect("duplicate bidir .ilb columns must compile and verify");
+
+    // [H2] + [I1]: $sop with WIDTH=6, DEPTH=2 (passes DEPTH/TABLE limits) whose input cones
+    // expand to 14^3 + 14^3 = 5,488 > 4,096 cubes must fail closed at $sop cube limit.
+    let mut ports = String::new();
+    let mut cells = String::new();
+    for g in 0..6usize {
+        let base_a = 2 + g * 14;
+        let bits_a: Vec<String> = (base_a..base_a + 7).map(|x| x.to_string()).collect();
+        let bits_b: Vec<String> = (base_a + 7..base_a + 14).map(|x| x.to_string()).collect();
+        let ynet = 200 + g;
+        ports.push_str(&format!(
+            r#""pa{g}": {{"direction":"input","bits":[{}]}}, "pb{g}": {{"direction":"input","bits":[{}]}},"#,
+            bits_a.join(","),
+            bits_b.join(",")
+        ));
+        cells.push_str(&format!(
+            r#""lo{g}": {{"type":"$logic_or","connections":{{"A":[{}],"B":[{}],"Y":[{ynet}]}}}},"#,
+            bits_a.join(","),
+            bits_b.join(",")
+        ));
+    }
+    // TABLE for WIDTH=6, DEPTH=2: row 0 = bits [0,1,2] all '1' (10), row 1 = bits [3,4,5] all '1' (10).
+    let table_sop = "101010000000000000101010";
+    let sop_json = format!(
+        r#"{{"modules":{{"m":{{"ports":{{{ports}"y":{{"direction":"output","bits":[300]}}}},"cells":{{{cells}"s":{{"type":"$sop","parameters":{{"WIDTH":6,"DEPTH":2,"TABLE":"{table_sop}"}},"connections":{{"A":[200,201,202,203,204,205],"Y":[300]}}}}}}}}}}}}"#
+    );
+    let sop_err = parse_yosys_json(&sop_json, None).unwrap_err();
+    assert!(sop_err.contains("exceeded cube limit"), "unexpected $sop error: {sop_err}");
+
+    // [H2] Bounded $_OR_ rejects 2,744 | 2,744 = 5,488 > 4,096 distinct cubes.
+    let or_json = format!(
+        r#"{{"modules":{{"m":{{"ports":{{{ports}"y":{{"direction":"output","bits":[300]}}}},"cells":{{{cells}"a01":{{"type":"$_AND_","connections":{{"A":[200],"B":[201],"Y":[210]}}}},"a012":{{"type":"$_AND_","connections":{{"A":[210],"B":[202],"Y":[211]}}}},"a34":{{"type":"$_AND_","connections":{{"A":[203],"B":[204],"Y":[212]}}}},"a345":{{"type":"$_AND_","connections":{{"A":[212],"B":[205],"Y":[213]}}}},"or_top":{{"type":"$_OR_","connections":{{"A":[211],"B":[213],"Y":[300]}}}}}}}}}}}}"#
+    );
+    let or_err = parse_yosys_json(&or_json, None).unwrap_err();
+    assert!(or_err.contains("exceeded cube limit"), "unexpected $_OR_ error: {or_err}");
+
+    // [H2] PLA merge_into rejects duplicate inverted !y columns merging past 4,096 cubes.
+    let mut pla_merge = format!(
+        ".i 24\n.o 3\n.ilb {}\n.ob !y !y !y\n",
+        (0..24).map(|i| format!("x{i}")).collect::<Vec<_>>().join(" ")
+    );
+    for col in 0..3usize {
+        let out = match col {
+            0 => "100",
+            1 => "010",
+            _ => "001",
+        };
+        for pair in 0..12usize {
+            let mut row = vec!['-'; 24];
+            let (c0, c1) = match col {
+                0 => ('1', '1'),
+                1 => ('0', '0'),
+                _ => ('1', '0'),
+            };
+            row[pair * 2] = c0;
+            row[pair * 2 + 1] = c1;
+            pla_merge.push_str(&row.into_iter().collect::<String>());
+            pla_merge.push(' ');
+            pla_merge.push_str(out);
+            pla_merge.push('\n');
+        }
+    }
+    pla_merge.push_str(".e\n");
+    let merge_err = parse_pla_tt2(&pla_merge, "merge_cap").unwrap_err();
+    assert!(
+        merge_err.contains("exceeded cube limit"),
+        "unexpected PLA merge_into error: {merge_err}"
+    );
+
+    // [M1] Conflicting .ob column roles rejected.
+    let bad_plas = [
+        ("reg_d_and_t", ".i 2\n.o 2\n.ilb a b\n.ob q.D q.T\n10 10\n01 01\n.e\n"),
+        ("reg_and_comb", ".i 2\n.o 2\n.ilb a b\n.ob q.D q\n10 10\n01 01\n.e\n"),
+        ("orphan_clk", ".i 1\n.o 1\n.ilb clk\n.ob q.C\n1 1\n.e\n"),
+        ("buried_oe", "#$ NODES n\n.i 2\n.o 2\n.ilb a b\n.ob n n.OE\n10 10\n01 01\n.e\n"),
+        // [L1] Orphaned .FB / .Q feedback rejected at parse time.
+        ("orphan_fb", ".i 1\n.o 1\n.ilb ghost.FB\n.ob y\n1 1\n.e\n"),
+        ("orphan_q", ".i 1\n.o 1\n.ilb ghost.Q\n.ob y\n1 1\n.e\n"),
+    ];
+    for (label, src) in bad_plas {
+        assert!(parse_pla_tt2(src, label).is_err(), "{label} must be rejected");
+    }
+
+    // [L3] Constant-bit input port rejected in Yosys JSON.
+    let const_in = r#"{"modules":{"m":{"ports":{"a":{"direction":"input","bits":["0"]},"y":{"direction":"output","bits":[2]}},"cells":{"g":{"type":"$_BUF_","connections":{"A":["0"],"Y":[2]}}}}}}"#;
+    assert!(parse_yosys_json(const_in, None).is_err());
+}
+

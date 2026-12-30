@@ -263,7 +263,15 @@ impl DecodedChip {
         state: &ChipSimState,
     ) -> Result<EvaluatedChipOutputs, String> {
         let n_mcs = db.macrocells.len();
-        let mut mc_fb = vec![false; n_mcs];
+        let mut mc_fb: Vec<bool> = (0..n_mcs)
+            .map(|i| {
+                if self.macrocells[i].opts["fb_mux"] == "sync" {
+                    state.ff_q[i]
+                } else {
+                    false
+                }
+            })
+            .collect();
         let mut mc_flb = vec![true; n_mcs];
         let mut mc_io_a = vec![false; n_mcs];
         let mut mc_io_en = vec![false; n_mcs];

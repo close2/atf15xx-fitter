@@ -87,6 +87,20 @@ pub fn compile_design(
         .ok_or_else(|| format!("unsupported package '{package}' for {}", family.canonical_name()))?
         .to_string();
 
+    let mut pre_opt_ir = ir.clone();
+    if options.open_drain_default {
+        for out in &mut pre_opt_ir.outputs {
+            out.open_drain = true;
+        }
+    }
+    for out in &mut pre_opt_ir.outputs {
+        out.fast_slew = pre_opt_ir
+            .fast_slew_overrides
+            .get(&out.name)
+            .copied()
+            .unwrap_or(out.fast_slew && options.fast_slew_default);
+    }
+
     optimize_ir_with_init(&mut ir, options.power_up_reset)?;
     let fit = if options.optimize_speed {
         let area_baseline_ir = ir.clone();
@@ -126,6 +140,8 @@ pub fn compile_design(
     } else {
         fit_design(db, &resolved_pkg, &mut ir, options)?
     };
+    // Verify the final bitstream directly against the untouched pre-optimization IR!
+    crate::verify::equiv::verify_fitted_bitstream(db, &pre_opt_ir, &fit, &fit.fuses, options)?;
     let timing = analyze_timing(family, options.speed_grade, options.low_power, &fit);
 
     let header = format!(

@@ -202,6 +202,12 @@ pub fn verify_fitted_bitstream(
             .pad_to_macrocell(pad)
             .ok_or_else(|| format!("pad '{pad}' for output '{}' has no macrocell", out.name))?;
         let dmc = &decoded.macrocells[mc_idx];
+        // Optimization may legally prove an output's OE is algebraically 0, leaving the
+        // pad unconfigured (`oe_mux = "GND"`). The vector loop below still enforces
+        // `ir_outs[out_idx] == None` across all vectors.
+        if dmc.opts["oe_mux"] == "GND" {
+            continue;
+        }
         let exp_drv = if out.open_drain || options.open_drain_default {
             "open_drain"
         } else {
@@ -477,35 +483,53 @@ pub fn verify_fitted_bitstream(
                 ));
             }
             if !exp_ar && !exp_as {
-                if got_clk != exp_clk {
-                    return Err(format!(
-                        "register '{rname}' (MC{}) CLK mismatch at vector #{vec_idx}: expected {exp_clk}, got {got_clk}",
-                        mc_idx + 1
-                    ));
-                }
-                let cur_q = sim_state.ff_q[mc_idx];
-                if got_ce != exp_ce {
-                    // Allow CE folded into D/T next-state logic (`got_ce == true`, `exp_ce == false`)
-                    // ONLY if the decoded next-state `got_d` strictly holds `cur_q`.
-                    if got_ce && !exp_ce {
-                        if got_d != cur_q {
-                            return Err(format!(
-                                "register '{rname}' (MC{}) folded-CE hold mismatch at vector #{vec_idx}: expected hold Q={cur_q}, got D={got_d} (got_ce=true, exp_ce=false)",
-                                mc_idx + 1
-                            ));
-                        }
-                    } else {
+                if reg.kind == StorageKind::Latch {
+                    // Transparent latches may legally fold CE into the gate enable (`clk' = clk & ce`, `ce' = 1`).
+                    let exp_en = exp_clk && exp_ce;
+                    let got_en = got_clk && got_ce;
+                    if got_en != exp_en {
                         return Err(format!(
-                            "register '{rname}' (MC{}) CE mismatch at vector #{vec_idx}: expected {exp_ce}, got {got_ce}",
+                            "register '{rname}' (MC{}) latch enable mismatch at vector #{vec_idx}: expected {exp_en} (clk={exp_clk}, ce={exp_ce}), got {got_en} (clk={got_clk}, ce={got_ce})",
                             mc_idx + 1
                         ));
                     }
-                }
-                if exp_ce && got_d != exp_d {
-                    return Err(format!(
-                        "register '{rname}' (MC{}) D mismatch at vector #{vec_idx}: expected {exp_d}, got {got_d}",
-                        mc_idx + 1
-                    ));
+                    if exp_en && got_d != exp_d {
+                        return Err(format!(
+                            "register '{rname}' (MC{}) D mismatch at vector #{vec_idx}: expected {exp_d}, got {got_d}",
+                            mc_idx + 1
+                        ));
+                    }
+                } else {
+                    if got_clk != exp_clk {
+                        return Err(format!(
+                            "register '{rname}' (MC{}) CLK mismatch at vector #{vec_idx}: expected {exp_clk}, got {got_clk}",
+                            mc_idx + 1
+                        ));
+                    }
+                    let cur_q = sim_state.ff_q[mc_idx];
+                    if got_ce != exp_ce {
+                        // Allow CE folded into D/T next-state logic (`got_ce == true`, `exp_ce == false`)
+                        // ONLY if the decoded next-state `got_d` strictly holds `cur_q`.
+                        if got_ce && !exp_ce {
+                            if got_d != cur_q {
+                                return Err(format!(
+                                    "register '{rname}' (MC{}) folded-CE hold mismatch at vector #{vec_idx}: expected hold Q={cur_q}, got D={got_d} (got_ce=true, exp_ce=false)",
+                                    mc_idx + 1
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "register '{rname}' (MC{}) CE mismatch at vector #{vec_idx}: expected {exp_ce}, got {got_ce}",
+                                mc_idx + 1
+                            ));
+                        }
+                    }
+                    if exp_ce && got_d != exp_d {
+                        return Err(format!(
+                            "register '{rname}' (MC{}) D mismatch at vector #{vec_idx}: expected {exp_d}, got {got_d}",
+                            mc_idx + 1
+                        ));
+                    }
                 }
             }
         }

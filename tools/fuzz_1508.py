@@ -415,11 +415,15 @@ class WorkerPool:
 
         eff_fmt = fmt
         if fmt == "v":
+            cells_v_s = str(CELLS_V)
+            if "\n" in cells_v_s or "\r" in cells_v_s or "\x00" in cells_v_s:
+                raise ValueError(f"invalid control character in Yosys path: {cells_v_s!r}")
+            cells_v_q = '"' + cells_v_s.replace("\\", "\\\\").replace('"', '\\"') + '"'
             (wdir / "work.v").write_text(src)
             ys_path = wdir / "synth.ys"
             ys_path.write_text(
                 "\n".join([
-                    f"read_verilog -lib {CELLS_V}",
+                    f"read_verilog -lib {cells_v_q}",
                     "read_verilog work.v",
                     "hierarchy",
                     "write_edif -attrprop work.edif",

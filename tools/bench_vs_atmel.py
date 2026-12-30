@@ -416,6 +416,13 @@ def parse_our_fit(fit_path: Path):
     }
 
 
+def _ys_quote(val) -> str:
+    s = str(val)
+    if "\n" in s or "\r" in s or "\x00" in s:
+        raise ValueError(f"invalid control character in Yosys path: {s!r}")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pkg: str = "PLCC44"):
     name = d["name"]
     v_file = work_dir / f"{name}.v"
@@ -426,18 +433,18 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
 
     abc_exe = (SP / "tools/ys/usr/bin/abc") if SP is not None else None
     abc_cmd = (
-        f"abc -exe {abc_exe} -liberty {cells_lib}"
+        f"abc -exe {_ys_quote(abc_exe)} -liberty {_ys_quote(cells_lib)}"
         if abc_exe is not None and abc_exe.exists()
-        else f"abc -liberty {cells_lib}"
+        else f"abc -liberty {_ys_quote(cells_lib)}"
     )
     ys_exact = "\n".join([
-        f"read_liberty -lib {cells_lib}",
-        f"read_verilog {v_file}",
+        f"read_liberty -lib {_ys_quote(cells_lib)}",
+        f"read_verilog {_ys_quote(v_file)}",
         "tribuf",
         "synth -flatten -noabc -auto-top",
-        f"techmap -map {techmap_v} -D skip_DFFE_XX_",
+        f"techmap -map {_ys_quote(techmap_v)} -D skip_DFFE_XX_",
         "simplemap",
-        f"dfflibmap -liberty {cells_lib}",
+        f"dfflibmap -liberty {_ys_quote(cells_lib)}",
         abc_cmd,
         "iopadmap -bits -inpad INBUF Q:A -outpad BUF A:Q -toutpad TRI ENA:A:Q -tinoutpad bibuf EN:Q:A:PAD",
         "clean",
@@ -446,7 +453,7 @@ def run_atmel_flow(d, work_dir: Path, max_opt: bool, tech: str = "ATF1502AS", pk
         "rename -wire -suffix _reg t:*DFF*",
         "rename -wire -suffix _comb",
         r"delete t:$scopeinfo",
-        f"write_edif -lsbidx {edif_file}",
+        f"write_edif -lsbidx {_ys_quote(edif_file)}",
     ])
     ys_script = work_dir / f"{name}_atmel.ys"
     ys_script.write_text(ys_exact + "\n")
@@ -542,9 +549,9 @@ def run_our_flow(
     ys_ours = work_dir / f"{name}_ours.ys"
     ys_ours.write_text(
         "\n".join([
-            f"read_verilog {v_file}",
-            f"script {synth_script}",
-            f"write_json {json_file}",
+            f"read_verilog {_ys_quote(v_file)}",
+            synth_script.read_text().rstrip("\n"),
+            f"write_json {_ys_quote(json_file)}",
         ])
         + "\n"
     )

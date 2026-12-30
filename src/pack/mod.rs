@@ -713,6 +713,9 @@ pub fn pack_design(
                 claimed_regs[reg_idx] = true;
                 let mut clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
                 let ce_is_zero = reg.ce.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+                if ce_is_zero && reg.kind == StorageKind::Latch {
+                    return Err("transparent latch with constant-0 enable is not supported".to_string());
+                }
                 let mut ce_cube = if ce_is_zero {
                     None
                 } else {
@@ -721,7 +724,8 @@ pub fn pack_design(
                 let mut data_sop = if ce_is_zero {
                     match reg.kind {
                         StorageKind::Tff => Sop::zero(),
-                        StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                        StorageKind::Dff => Sop::var(reg.signal, true),
+                        StorageKind::Latch => unreachable!(),
                     }
                 } else {
                     reg.data.clone()
@@ -729,13 +733,20 @@ pub fn pack_design(
                 // PT4 cannot be both product-term CLK and CE simultaneously
                 if matches!(clk, ClockSource::ProductTerm(_)) && ce_cube.is_some() {
                     let ce_s = reg.ce.as_ref().unwrap();
+                    if reg.kind == StorageKind::Latch {
+                        return Err(format!(
+                            "transparent latch '{}' cannot combine CE with a non-GCLK gate enable without feedback",
+                            ir.signals[reg.signal].name
+                        ));
+                    }
                     let q = Sop::var(reg.signal, true);
                     data_sop = match reg.kind {
                         StorageKind::Tff => try_and_sop(ce_s, &data_sop)?,
-                        _ => crate::opt::or_sop(
+                        StorageKind::Dff => crate::opt::try_or_sop(
                             &try_and_sop(ce_s, &data_sop)?,
                             &try_and_sop(&try_complement_sop(ce_s)?, &q)?,
-                        ),
+                        )?,
+                        StorageKind::Latch => unreachable!(),
                     };
                     ce_cube = None;
                     clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
@@ -849,6 +860,9 @@ pub fn pack_design(
         }
         let clk = classify_clock(ir, &reg.clk, guaranteed_gclks)?;
         let ce_is_zero = reg.ce.as_ref().map(|s| s.is_zero()).unwrap_or(false);
+        if ce_is_zero && reg.kind == StorageKind::Latch {
+            return Err("transparent latch with constant-0 enable is not supported".to_string());
+        }
         let mut ce_cube = if ce_is_zero {
             None
         } else {
@@ -857,7 +871,8 @@ pub fn pack_design(
         let mut data_sop = if ce_is_zero {
             match reg.kind {
                 StorageKind::Tff => Sop::zero(),
-                StorageKind::Dff | StorageKind::Latch => Sop::var(reg.signal, true),
+                StorageKind::Dff => Sop::var(reg.signal, true),
+                StorageKind::Latch => unreachable!(),
             }
         } else {
             reg.data.clone()
@@ -869,13 +884,20 @@ pub fn pack_design(
         };
         if matches!(clk, ClockSource::ProductTerm(_)) && ce_cube.is_some() {
             let ce_s = reg.ce.as_ref().unwrap();
+            if reg.kind == StorageKind::Latch {
+                return Err(format!(
+                    "transparent latch '{}' cannot combine CE with a non-GCLK gate enable without feedback",
+                    ir.signals[reg.signal].name
+                ));
+            }
             let q = Sop::var(reg.signal, true);
             data_sop = match reg.kind {
                 StorageKind::Tff => try_and_sop(ce_s, &data_sop)?,
-                _ => crate::opt::or_sop(
+                StorageKind::Dff => crate::opt::try_or_sop(
                     &try_and_sop(ce_s, &data_sop)?,
                     &try_and_sop(&try_complement_sop(ce_s)?, &q)?,
-                ),
+                )?,
+                StorageKind::Latch => unreachable!(),
             };
             ce_cube = None;
             fast_in = None;

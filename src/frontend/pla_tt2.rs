@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{CpldIr, Cube, IrNode, IrOutput, IrRegister, MAX_SIGNALS, SignalKind, Sop, StorageKind};
-use crate::opt::try_complement_sop;
+use crate::opt::{MAX_SOP_CUBE_CAP, absorb_cubes, try_complement_sop};
 
 const MAX_PLA_OUTPUTS: usize = 1024;
 const MAX_PLA_ROWS: usize = 65_536;
+const MAX_PLA_CELLS: usize = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputRole {
@@ -273,34 +274,43 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
     let mut comb_targets: BTreeSet<String> = BTreeSet::new();
 
     for (base, role, _) in &parsed_obs {
-        match role {
-            OutputRole::RegD => {
-                reg_kinds.insert(base.clone(), StorageKind::Dff);
-            }
-            OutputRole::RegT => {
-                reg_kinds.insert(base.clone(), StorageKind::Tff);
-            }
-            OutputRole::LatchD => {
-                reg_kinds.insert(base.clone(), StorageKind::Latch);
-            }
+        let new_kind = match role {
+            OutputRole::RegD => Some(StorageKind::Dff),
+            OutputRole::RegT => Some(StorageKind::Tff),
+            OutputRole::LatchD => Some(StorageKind::Latch),
             OutputRole::OutputEnable => {
                 has_oe.insert(base.clone());
+                None
             }
             OutputRole::Comb => {
                 comb_targets.insert(base.clone());
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(kind) = new_kind {
+            if let Some(&prev) = reg_kinds.get(base) {
+                if prev != kind {
+                    return Err(format!(
+                        "conflicting storage kinds ({prev:?} vs {kind:?}) for signal '{base}' in .ob"
+                    ));
+                }
+            } else {
+                reg_kinds.insert(base.clone(), kind);
+            }
         }
     }
 
     let mut ir = CpldIr::new(design_name);
     ir.pin_constraints = pin_map;
 
-    // Map each .ilb column to a signal in CpldIr
-    let mut ilb_sig_ids: Vec<usize> = Vec::with_capacity(ni);
+    // Map each .ilb column to a signal in CpldIr in two passes so primary inputs
+    // claim their names before synthetic `<name>$pad` bidirectional feedback signals.
+    let mut ilb_sig_ids: Vec<usize> = vec![0; ni];
+    let mut deferred_bidir: Vec<(usize, String)> = Vec::new();
     let mut bidir_pad_sigs: BTreeMap<String, usize> = BTreeMap::new();
 
-    for raw_in in &ilb {
+    for (col, raw_in) in ilb.iter().enumerate() {
         if let Some(base) = raw_in
             .strip_suffix(".Q")
             .or_else(|| raw_in.strip_suffix(".q"))
@@ -313,38 +323,42 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
                 SignalKind::CombNode
             };
             let id = ir.intern_signal(base, kind)?;
-            ilb_sig_ids.push(id);
+            ilb_sig_ids[col] = id;
         } else if let Some(base) = raw_in
             .strip_suffix(".PIN")
             .or_else(|| raw_in.strip_suffix(".pin"))
             .or_else(|| raw_in.strip_suffix(".IO"))
             .or_else(|| raw_in.strip_suffix(".io"))
         {
-            let pad_sig_name = format!("{base}$pad");
-            let id = ir.intern_signal(&pad_sig_name, SignalKind::InputPad)?;
-            bidir_pad_sigs.insert(base.to_string(), id);
-            ilb_sig_ids.push(id);
+            deferred_bidir.push((col, base.to_string()));
         } else if reg_kinds.contains_key(raw_in) {
             let id = ir.intern_signal(raw_in, SignalKind::Register)?;
-            ilb_sig_ids.push(id);
+            ilb_sig_ids[col] = id;
         } else if comb_targets.contains(raw_in) {
             if has_oe.contains(raw_in) && !declared_nodes.contains(raw_in) {
-                // Tri-stated bidirectional pin feedback read from the pin
-                let pad_sig_name = format!("{raw_in}$pad");
-                let id = ir.intern_signal(&pad_sig_name, SignalKind::InputPad)?;
-                bidir_pad_sigs.insert(raw_in.clone(), id);
-                ilb_sig_ids.push(id);
+                deferred_bidir.push((col, raw_in.clone()));
             } else {
                 let id = ir.intern_signal(raw_in, SignalKind::CombNode)?;
-                ilb_sig_ids.push(id);
+                ilb_sig_ids[col] = id;
             }
         } else {
             let id = ir.intern_signal(raw_in, SignalKind::InputPad)?;
             if !ir.inputs.iter().any(|(_, s)| *s == id) {
                 ir.inputs.push((raw_in.clone(), id));
             }
-            ilb_sig_ids.push(id);
+            ilb_sig_ids[col] = id;
         }
+    }
+    for (col, base) in deferred_bidir {
+        let id = if let Some(&existing) = bidir_pad_sigs.get(&base) {
+            existing
+        } else {
+            let pad_sig_name = format!("{base}$pad");
+            let id = ir.intern_unique_signal(&pad_sig_name, SignalKind::InputPad, col as u64)?;
+            bidir_pad_sigs.insert(base, id);
+            id
+        };
+        ilb_sig_ids[col] = id;
     }
 
     // Ensure all registers and comb targets have interned signal IDs
@@ -355,6 +369,13 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
         if declared_nodes.contains(cname) {
             ir.intern_signal(cname, SignalKind::CombNode)?;
         }
+    }
+
+    if rows.len().saturating_mul(no) > MAX_PLA_CELLS {
+        return Err(format!(
+            "PLA table too large ({} rows x {no} outputs > {MAX_PLA_CELLS} cells)",
+            rows.len()
+        ));
     }
 
     // Build SOP per .ob column
@@ -398,7 +419,31 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
         for (ocol, och) in out_pat.chars().enumerate() {
             if och == '1' {
                 col_sops[ocol].cubes.push(cube);
+                if col_sops[ocol].cubes.len() > MAX_SOP_CUBE_CAP * 4 {
+                    let cubes = std::mem::take(&mut col_sops[ocol].cubes);
+                    let absorbed = absorb_cubes(cubes);
+                    if absorbed.len() > MAX_SOP_CUBE_CAP {
+                        return Err(format!(
+                            "PLA output column #{ocol} exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                            absorbed.len()
+                        ));
+                    }
+                    col_sops[ocol].cubes = absorbed;
+                }
             }
+        }
+    }
+    for (ocol, sop) in col_sops.iter_mut().enumerate() {
+        if !sop.cubes.is_empty() {
+            let cubes = std::mem::take(&mut sop.cubes);
+            let absorbed = absorb_cubes(cubes);
+            if absorbed.len() > MAX_SOP_CUBE_CAP {
+                return Err(format!(
+                    "PLA output column #{ocol} exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                    absorbed.len()
+                ));
+            }
+            sop.cubes = absorbed;
         }
     }
 
@@ -415,35 +460,88 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
     }
 
     let mut bundles: BTreeMap<String, TargetBundle> = BTreeMap::new();
+    let merge_into = |slot: &mut Option<Sop>, addition: Sop, label: &str| -> Result<(), String> {
+        if addition.cubes.len() > MAX_SOP_CUBE_CAP {
+            return Err(format!(
+                "PLA target '{label}' exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                addition.cubes.len()
+            ));
+        }
+        if let Some(existing) = slot {
+            existing.cubes.extend(addition.cubes);
+            if existing.cubes.len() > MAX_SOP_CUBE_CAP * 2 {
+                let cubes = std::mem::take(&mut existing.cubes);
+                let absorbed = absorb_cubes(cubes);
+                if absorbed.len() > MAX_SOP_CUBE_CAP {
+                    return Err(format!(
+                        "PLA target '{label}' exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                        absorbed.len()
+                    ));
+                }
+                existing.cubes = absorbed;
+            }
+        } else {
+            *slot = Some(addition);
+        }
+        Ok(())
+    };
     for (ocol, (base, role, inverted)) in parsed_obs.into_iter().enumerate() {
         let mut sop = std::mem::take(&mut col_sops[ocol]);
         if inverted {
             sop = try_complement_sop(&sop)?;
         }
+        let label = base.clone();
         let b = bundles.entry(base).or_default();
-        let merge_into = |slot: &mut Option<Sop>, addition: Sop| {
-            if let Some(existing) = slot {
-                existing.cubes.extend(addition.cubes);
-            } else {
-                *slot = Some(addition);
-            }
-        };
         match role {
-            OutputRole::Comb => merge_into(&mut b.comb, sop),
+            OutputRole::Comb => merge_into(&mut b.comb, sop, &label)?,
             OutputRole::RegD | OutputRole::RegT | OutputRole::LatchD => {
-                merge_into(&mut b.reg_data, sop)
+                merge_into(&mut b.reg_data, sop, &label)?
             }
-            OutputRole::Clock => merge_into(&mut b.clk, sop),
-            OutputRole::ClockEnable => merge_into(&mut b.ce, sop),
-            OutputRole::AsyncReset => merge_into(&mut b.ar, sop),
-            OutputRole::AsyncPreset => merge_into(&mut b.ap, sop),
-            OutputRole::OutputEnable => merge_into(&mut b.oe, sop),
+            OutputRole::Clock => merge_into(&mut b.clk, sop, &label)?,
+            OutputRole::ClockEnable => merge_into(&mut b.ce, sop, &label)?,
+            OutputRole::AsyncReset => merge_into(&mut b.ar, sop, &label)?,
+            OutputRole::AsyncPreset => merge_into(&mut b.ap, sop, &label)?,
+            OutputRole::OutputEnable => merge_into(&mut b.oe, sop, &label)?,
         }
     }
 
-    for (name, bundle) in bundles {
+    let absorb_and_cap = |slot: &mut Option<Sop>, label: &str| -> Result<(), String> {
+        if let Some(sop) = slot {
+            if !sop.cubes.is_empty() {
+                let cubes = std::mem::take(&mut sop.cubes);
+                let absorbed = absorb_cubes(cubes);
+                if absorbed.len() > MAX_SOP_CUBE_CAP {
+                    return Err(format!(
+                        "PLA target '{label}' exceeded cube limit ({} > {MAX_SOP_CUBE_CAP})",
+                        absorbed.len()
+                    ));
+                }
+                sop.cubes = absorbed;
+            }
+        }
+        Ok(())
+    };
+
+    for (name, mut bundle) in bundles {
+        absorb_and_cap(&mut bundle.comb, &name)?;
+        absorb_and_cap(&mut bundle.reg_data, &name)?;
+        absorb_and_cap(&mut bundle.clk, &name)?;
+        absorb_and_cap(&mut bundle.ce, &name)?;
+        absorb_and_cap(&mut bundle.ar, &name)?;
+        absorb_and_cap(&mut bundle.ap, &name)?;
+        absorb_and_cap(&mut bundle.oe, &name)?;
         let is_buried = declared_nodes.contains(&name);
         if let Some(&rkind) = reg_kinds.get(&name) {
+            if bundle.comb.is_some() {
+                return Err(format!(
+                    "conflicting combinational and register equations for '{name}' in .ob"
+                ));
+            }
+            if is_buried && bundle.oe.is_some() {
+                return Err(format!(
+                    "buried node '{name}' cannot specify an output enable (.OE) in .ob"
+                ));
+            }
             let sig_id = ir.intern_signal(&name, SignalKind::Register)?;
             let reg_idx = ir.registers.len();
             let clk_sop = bundle.clk.unwrap_or_else(|| {
@@ -480,37 +578,74 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
                     fast_slew: true,
                 });
             }
-        } else if is_buried {
-            let sig_id = ir.intern_signal(&name, SignalKind::CombNode)?;
-            ir.nodes.push(IrNode {
-                signal: sig_id,
-                expr: bundle.comb.unwrap_or_else(Sop::zero),
-            });
         } else {
-            let expr = bundle.comb.unwrap_or_else(Sop::zero);
-            // If this output name is also referenced internally as a CombNode, keep an IrNode too
-            let out_data = if let Some(&sig_id) = ir.signal_by_name.get(&name) {
-                if ir.signals[sig_id].kind == SignalKind::CombNode {
-                    ir.nodes.push(IrNode {
-                        signal: sig_id,
-                        expr: expr.clone(),
-                    });
-                    Sop::var(sig_id, true)
+            if bundle.clk.is_some()
+                || bundle.ce.is_some()
+                || bundle.ar.is_some()
+                || bundle.ap.is_some()
+            {
+                return Err(format!(
+                    "control equation (.C/.CE/.AR/.AP) for '{name}' has no matching .D/.T/.L register equation"
+                ));
+            }
+            if is_buried && bundle.oe.is_some() {
+                return Err(format!(
+                    "buried node '{name}' cannot specify an output enable (.OE) in .ob"
+                ));
+            }
+            if is_buried {
+                let sig_id = ir.intern_signal(&name, SignalKind::CombNode)?;
+                ir.nodes.push(IrNode {
+                    signal: sig_id,
+                    expr: bundle.comb.unwrap_or_else(Sop::zero),
+                });
+            } else {
+                let expr = bundle.comb.unwrap_or_else(Sop::zero);
+                // If this output name is also referenced internally as a CombNode, keep an IrNode too
+                let out_data = if let Some(&sig_id) = ir.signal_by_name.get(&name) {
+                    if ir.signals[sig_id].kind == SignalKind::CombNode {
+                        ir.nodes.push(IrNode {
+                            signal: sig_id,
+                            expr: expr.clone(),
+                        });
+                        Sop::var(sig_id, true)
+                    } else {
+                        expr
+                    }
                 } else {
                     expr
-                }
-            } else {
-                expr
-            };
-            ir.outputs.push(IrOutput {
-                name: name.clone(),
-                data: out_data,
-                direct_reg: None,
-                oe: bundle.oe,
-                bidir_feedback_sig: bidir_pad_sigs.get(&name).copied(),
-                open_drain: false,
-                fast_slew: true,
-            });
+                };
+                ir.outputs.push(IrOutput {
+                    name: name.clone(),
+                    data: out_data,
+                    direct_reg: None,
+                    oe: bundle.oe,
+                    bidir_feedback_sig: bidir_pad_sigs.get(&name).copied(),
+                    open_drain: false,
+                    fast_slew: true,
+                });
+            }
+        }
+    }
+
+    // Reject orphaned .FB/.Q feedback signals lacking a matching IrNode/IrRegister definition.
+    let defined_nodes: BTreeSet<usize> = ir.nodes.iter().map(|n| n.signal).collect();
+    let defined_regs: BTreeSet<usize> = ir.registers.iter().map(|r| r.signal).collect();
+    for (sig_id, sig) in ir.signals.iter().enumerate() {
+        match sig.kind {
+            SignalKind::CombNode if !defined_nodes.contains(&sig_id) => {
+                return Err(format!(
+                    "orphaned feedback signal '{}' has no matching definition in .ob",
+                    sig.name
+                ));
+            }
+            SignalKind::Register if !defined_regs.contains(&sig_id) => {
+                return Err(format!(
+                    "orphaned register feedback '{}' has no matching .D/.T/.L definition in .ob",
+                    sig.name
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -527,6 +662,46 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
                 "signal '{}' cannot be both an input and an output",
                 out.name
             ));
+        }
+    }
+
+    // Reject combinational cycles among IrNode definitions (e.g., `a = a`).
+    let node_by_sig: BTreeMap<usize, usize> = ir
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.signal, idx))
+        .collect();
+    let mut color = vec![0u8; ir.nodes.len()]; // 0 = unvisited, 1 = visiting, 2 = done
+    for start in 0..ir.nodes.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, bool)> = vec![(start, false)];
+        while let Some((nidx, done)) = stack.pop() {
+            if done {
+                color[nidx] = 2;
+                continue;
+            }
+            if color[nidx] == 2 {
+                continue;
+            }
+            color[nidx] = 1;
+            stack.push((nidx, true));
+            let mut mask = ir.nodes[nidx].expr.used_vars_mask();
+            while let Some(dep) = mask.pop_first() {
+                if let Some(&dep_idx) = node_by_sig.get(&dep) {
+                    if color[dep_idx] == 1 {
+                        return Err(format!(
+                            "combinational cycle detected involving node '{}'",
+                            ir.signals[ir.nodes[dep_idx].signal].name
+                        ));
+                    }
+                    if color[dep_idx] == 0 {
+                        stack.push((dep_idx, false));
+                    }
+                }
+            }
         }
     }
 

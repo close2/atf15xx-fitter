@@ -36,7 +36,7 @@ Measured with [`tools/bench_vs_atmel.py`](tools/bench_vs_atmel.py) (end-to-end V
 
 | Design | Package | `fit1508` (default) | `fit1508` (max-opt) | `atf15xx-fitter` (ours) |
 | --- | --- | --- | --- | --- |
-| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `PLCC84` | `88 MC / 346 PT / 223 UIM` (1326 ms) | `FAIL` (1378 ms) | **`80 MC (-9.1%) / 221 PT (-36.1%) / 138 UIM (-38.1%)`** (3677 ms) |
+| `pwm4_spi_soc` (4-ch 8-bit PWM + SPI slave) | `PLCC84` | `88 MC / 346 PT / 223 UIM` (1326 ms) | `FAIL` (1378 ms) | **`80 MC (-9.1%) / 221 PT (-36.1%) / 137 UIM (-38.6%)`** (3677 ms) |
 | `quad_cnt16_bus` (4× 16-bit timers + tri-state bus) | `TQFP100` | `FAIL` (671 ms) | `FAIL` (521 ms) | **`80 MC / 200 PT / 164 UIM`** (4060 ms) |
 | `cnt64_ar_ce` (64-bit counter w/ AR & CE) | `PLCC84` | `FAIL` (874 ms) | `FAIL` (824 ms) | **`68 MC / 131 PT / 127 UIM`** (1361 ms) |
 | `shift_alu48` (48-bit shift/counter + `|q`) | `PQFP160` | `TIMEOUT (>15s)` | `FAIL` (820 ms) | **`54 MC / 196 PT / 121 UIM`** (2762 ms) |
@@ -90,6 +90,16 @@ flowchart LR
 | [`src/chipdb/`](src/chipdb/) | Embedded gzip-compressed fuse databases and default template `.jed` files for `ATF1502AS`, `ATF1504AS`, and `ATF1508AS`. |
 
 ## Quick Start
+
+### Prebuilt Binaries
+
+Download prebuilt release archives (each bundled with `yosys/synth_atf15xx.ys`, `README.md`, and `LICENSE`) from [GitHub Releases](https://github.com/close2/atf15xx-fitter/releases):
+
+- **Linux:** `x86_64-unknown-linux-gnu`, static `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu` (`.tar.gz`)
+- **Windows:** `x86_64-pc-windows-msvc` (`.zip`)
+- **macOS:** `aarch64-apple-darwin`, `x86_64-apple-darwin` (`.tar.gz`)
+
+Verify downloads with the published `SHA256SUMS.txt`.
 
 ### Build
 
