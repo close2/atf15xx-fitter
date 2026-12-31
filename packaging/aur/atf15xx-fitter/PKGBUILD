@@ -1,6 +1,6 @@
 # Maintainer: Christian Loitsch <git@3.141.email>
 pkgname=atf15xx-fitter
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc='Open-source place-and-route fitter for Microchip/Atmel ATF15xx CPLDs'
 arch=('x86_64' 'aarch64')

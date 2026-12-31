@@ -284,7 +284,7 @@ fn legalize_locked_cascades(
                                 crate::opt::try_complement_sop(ce_s).ok().and_then(|nce| {
                                     let t1 = crate::opt::try_and_sop(ce_s, &reg.data).ok()?;
                                     let t2 = crate::opt::try_and_sop(&nce, &q).ok()?;
-                                    Some(crate::opt::minimize_sop(&crate::opt::or_sop(&t1, &t2)))
+                                    Some(crate::opt::minimize_sop(&crate::opt::try_or_sop(&t1, &t2).ok()?))
                                 })
                             }
                             StorageKind::Latch => unreachable!(),
@@ -809,7 +809,18 @@ pub fn fit_design(
                 continue;
             }
         }
-        if options.preassign != PreassignMode::Ignore && unit_locked_mc[u.id].is_none() {
+        let split_from_constrained_output = u.output_idx.is_none()
+            && u.primary_reg_idx.is_some_and(|r| {
+                ir.outputs.iter().enumerate().any(|(oidx, o)| {
+                    o.direct_reg == Some(r)
+                        && (out_locked_mc_pre[oidx].is_some()
+                            || out_undriven_pad_pre[oidx].is_some())
+                })
+            });
+        if options.preassign != PreassignMode::Ignore
+            && unit_locked_mc[u.id].is_none()
+            && !split_from_constrained_output
+        {
             if let Some(&mc_num) = ir.mc_constraints.get(&u.label) {
                 if mc_num == 0 || mc_num > n_mcs {
                     if options.preassign == PreassignMode::Keep {
@@ -2641,7 +2652,10 @@ pub fn fit_design(
         }
         max_comb_levels = max_comb_levels.max(1 + max_in);
     }
-    let has_comb_paths = ir.outputs.iter().any(|o| o.direct_reg.is_none());
+    let has_comb_paths = ir
+        .outputs
+        .iter()
+        .any(|o| o.direct_reg.is_none() && !o.oe.as_ref().map(|s| s.is_zero()).unwrap_or(false));
 
     let fit_res = FitResult {
         fuses,

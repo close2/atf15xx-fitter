@@ -6,7 +6,7 @@
 
 rustPlatform.buildRustPackage rec {
   pname = "atf15xx-fitter";
-  version = "1.0.1";
+  version = "1.0.2";
 
   src = fetchFromGitHub {
     owner = "close2";

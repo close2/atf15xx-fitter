@@ -1203,7 +1203,7 @@ fn adversarial_parsers_fail_safely_without_panic_oom_or_stack_overflow() {
     // 4. JEDEC huge QF rejection + multi-byte UTF-8 after ETX + control-char sanitization
     assert!(parse_jed("\x02t*\nQF999999999999*\n\x030000").is_err());
     let utf8_jed = parse_jed("\x02t*\nQF8*\nF0*\nC0000*\n\x03ééé");
-    assert!(utf8_jed.is_ok());
+    assert!(utf8_jed.is_err());
     let mut j = JedecFile::new("bad\x03\x02*\x00name", vec![0; 8]);
     j.notes.push("note\x03*end".to_string());
     let rendered = j.to_jed_string();
@@ -2139,7 +2139,7 @@ fn datasheet_timing_grades_trpa_and_device_variant_headers() {
     lp_fit.uses_pterm_async = true;
     let lp_rep = analyze_timing(DeviceFamily::Atf1504As, 10, true, &lp_fit);
     assert!((lp_rep.max_tpd_ns - 37.0).abs() < 1e-6); // (10+11) + (5+11)
-    assert!((lp_rep.max_tzx_ns.unwrap() - 16.0).abs() < 1e-6); // 5 + 11
+    assert!((lp_rep.max_tzx_ns.unwrap() - 22.5).abs() < 1e-6); // 0.5 + 1 + 5 + 11 + 5
     assert!((lp_rep.max_tclr_ns.unwrap() - 20.5).abs() < 1e-6); // 0.5 + 1 + 5 + 11 + 3
     let lp_simple = analyze_timing(DeviceFamily::Atf1504As, 10, true, &base_fit);
     assert!((lp_simple.max_tpd_ns - 21.0).abs() < 1e-6); // 10 + 11
@@ -2187,4 +2187,236 @@ fn datasheet_timing_grades_trpa_and_device_variant_headers() {
     assert!(res.fit_report.contains("Device: ATF1504ASL  Package: PLCC44"));
     assert!((res.timing.max_tpd_ns - 25.0).abs() < 1e-6);
 }
+
+#[test]
+fn round7_minor_hardening_regression() {
+    use atf15xx_fitter::frontend::pla_tt2::parse_pla_tt2;
+    use atf15xx_fitter::frontend::yosys_json::parse_yosys_json;
+
+    // 1. Unrecognized dotted suffix with base ending in '-' preserves polarity and full label.
+    let pla_dash_ext = ".i 1\n.o 1\n.ilb a\n.ob foo-.bar\n1 1\n.e\n";
+    let ir_dash = parse_pla_tt2(pla_dash_ext, "dash_ext").expect("foo-.bar should parse");
+    assert_eq!(ir_dash.outputs.len(), 1);
+    assert_eq!(ir_dash.outputs[0].name, "foo-.bar");
+    let a_id = ir_dash.signal_by_name["a"];
+    assert_eq!(ir_dash.outputs[0].data, atf15xx_fitter::ir::Sop::var(a_id, true));
+
+    // 2. Implicit clk/CLK fallback only binds to InputPad, not a register named clk.
+    let pla_self_clk = ".i 1\n.o 1\n.ilb d\n.ob clk.D\n1 1\n.e\n";
+    let ir_clk = parse_pla_tt2(pla_self_clk, "self_clk").expect("clk.D without .C should parse");
+    assert_eq!(ir_clk.registers.len(), 1);
+    assert!(
+        ir_clk.registers[0].clk.is_zero(),
+        "register named clk must not implicitly clock itself"
+    );
+
+    // 3. Bare/empty signal names in .ob and .ilb are rejected.
+    for bad_ob in ["!", "-", ".D", "!.OE"] {
+        let pla = format!(".i 1\n.o 1\n.ilb a\n.ob {bad_ob}\n1 1\n.e\n");
+        assert!(
+            parse_pla_tt2(&pla, "bad_ob").is_err(),
+            "expected error for empty .ob target '{bad_ob}'"
+        );
+    }
+    for bad_ilb in [".Q", ".FB", ".PIN", ".IO"] {
+        let pla = format!(".i 1\n.o 1\n.ilb {bad_ilb}\n.ob y\n1 1\n.e\n");
+        assert!(
+            parse_pla_tt2(&pla, "bad_ilb").is_err(),
+            "expected error for empty .ilb label '{bad_ilb}'"
+        );
+    }
+
+    // 4. Malformed JEDEC C fuse checksum fields are rejected.
+    assert!(parse_jed("\x02t*\nQF8*\nF0*\nCZZZZ*\n\x030000").is_err());
+    assert!(parse_jed("\x02t*\nQF8*\nF0*\nC123*\n\x030000").is_err());
+
+    // 5. Malformed Yosys JSON $sop TABLE length or non-binary alphabet is rejected.
+    for bad_tbl in ["1", "101", "1x"] {
+        let sop = format!(
+            r#"{{"modules":{{"m":{{"ports":{{"a":{{"direction":"input","bits":[2]}},"y":{{"direction":"output","bits":[3]}}}},"cells":{{"s":{{"type":"$sop","parameters":{{"WIDTH":1,"DEPTH":1,"TABLE":"{bad_tbl}"}},"connections":{{"A":[2],"Y":[3]}}}}}}}}}}"#
+        );
+        assert!(
+            parse_yosys_json(&sop, None).is_err(),
+            "expected error for malformed $sop TABLE '{bad_tbl}'"
+        );
+    }
+}
+
+#[test]
+fn round8_timing_tzx_disabled_oe_and_jed_etx_regression() {
+    use std::collections::BTreeMap;
+
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+    use atf15xx_fitter::pnr::FitResult;
+    use atf15xx_fitter::timing::analyze_timing;
+
+    // 1. max_tzx_ns includes tIN + tUIM + tLAC (+ tRPA) + tZX1/tZX3, and array clock uses fACNT.
+    let base_fit = FitResult {
+        fuses: Vec::new(),
+        input_pads: BTreeMap::new(),
+        output_pads: BTreeMap::new(),
+        register_mcs: BTreeMap::from([(0, 0)]),
+        used_macrocells: 1,
+        used_product_terms: 1,
+        used_foldbacks: 0,
+        max_cascade_hops: 0,
+        max_comb_levels: 1,
+        has_comb_paths: false,
+        uses_global_clock: true,
+        uses_array_clock: false,
+        uses_pterm_ce: false,
+        uses_pterm_oe: true,
+        uses_pterm_async: false,
+        has_array_reg_data: true,
+        any_slow_slew_output: false,
+        block_stats: Vec::new(),
+        pin_summary: Vec::new(),
+    };
+    let tzx_fast = analyze_timing(DeviceFamily::Atf1504As, 10, false, &base_fit);
+    assert!((tzx_fast.max_tzx_ns.unwrap() - 11.5).abs() < 1e-6); // 0.5 + 1 + 5 + 5
+
+    let mut slow_fit = base_fit.clone();
+    slow_fit.any_slow_slew_output = true;
+    let tzx_slow = analyze_timing(DeviceFamily::Atf1504As, 10, false, &slow_fit);
+    assert!((tzx_slow.max_tzx_ns.unwrap() - 15.5).abs() < 1e-6); // 0.5 + 1 + 5 + 9 (tZX3)
+
+    let mut aclk_20 = base_fit.clone();
+    aclk_20.uses_global_clock = false;
+    aclk_20.uses_array_clock = true;
+    let rep_20 = analyze_timing(DeviceFamily::Atf1504As, 20, false, &aclk_20);
+    assert!(
+        (rep_20.est_fmax_mhz.unwrap() - 58.8).abs() < 0.05,
+        "expected -20 array clock fACNT=58.8 MHz, got {:?}",
+        rep_20.est_fmax_mhz
+    );
+
+    // 2. Permanently disabled/input-only bidir output (oe == 0) must not yield has_comb_paths or tPD.
+    let mut ir = CpldIr::new("disabled_oe_only");
+    let clk = ir.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let z_pad = ir.intern_signal("z$pad", SignalKind::InputPad).unwrap();
+    let q_sig = ir.intern_signal("q", SignalKind::Register).unwrap();
+    ir.inputs.push(("clk".to_string(), clk));
+    ir.registers.push(IrRegister {
+        signal: q_sig,
+        kind: StorageKind::Dff,
+        data: Sop::var(z_pad, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: None,
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q".to_string(),
+        data: Sop::var(q_sig, true),
+        direct_reg: Some(0),
+        oe: None,
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    ir.outputs.push(IrOutput {
+        name: "z".to_string(),
+        data: Sop::zero(),
+        direct_reg: None,
+        oe: Some(Sop::zero()),
+        bidir_feedback_sig: Some(z_pad),
+        open_drain: false,
+        fast_slew: true,
+    });
+    let res = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("registered + disabled bidir output compiles");
+    assert!(!res.fit.has_comb_paths);
+    assert_eq!(res.timing.max_tpd_ns, 0.0);
+
+    // 3. Malformed ETX transmission checksum trailers are rejected; 0000 sentinel is accepted.
+    assert!(parse_jed("\x02t*\nQF8*\nF0*\nC0000*\n\x030000").is_ok());
+    for bad in [
+        "\x02t*\nQF8*\nF0*\nC0000*\n\x03ZZZZ",
+        "\x02t*\nQF8*\nF0*\nC0000*\n\x03123",
+        "\x02t*\nQF8*\nF0*\nC0000*\n\x0300001",
+        "t*\nQF8*\nF0*\n\x031234",
+    ] {
+        assert!(parse_jed(bad).is_err(), "expected error for bad ETX trailer: {bad:?}");
+    }
+}
+
+#[test]
+fn round9_split_reg_mc_constraint_and_pin_attr_regression() {
+    use atf15xx_fitter::chipdb::ChipDb;
+    use atf15xx_fitter::frontend::constraints::apply_pin_constraints;
+    use atf15xx_fitter::ir::{CpldIr, IrOutput, IrRegister, SignalKind, Sop, StorageKind};
+
+    // 1. Registered output with pt5_conflict (ap + pterm oe) splits into output + buried reg;
+    //    constraining `q = MC 1` must lock the output pad to MC1 and let the split reg float.
+    let mut ir = CpldIr::new("split_mc_lock");
+    let clk = ir.intern_signal("clk", SignalKind::InputPad).unwrap();
+    let d = ir.intern_signal("d", SignalKind::InputPad).unwrap();
+    let pre = ir.intern_signal("pre", SignalKind::InputPad).unwrap();
+    let en = ir.intern_signal("en", SignalKind::InputPad).unwrap();
+    let q_sig = ir.intern_signal("q", SignalKind::Register).unwrap();
+    ir.inputs.extend([
+        ("clk".to_string(), clk),
+        ("d".to_string(), d),
+        ("pre".to_string(), pre),
+        ("en".to_string(), en),
+    ]);
+    ir.registers.push(IrRegister {
+        signal: q_sig,
+        kind: StorageKind::Dff,
+        data: Sop::var(d, true),
+        clk: Sop::var(clk, true),
+        ce: None,
+        ar: None,
+        ap: Some(Sop::var(pre, true)),
+        init: Some(false),
+        fast_input_pad: None,
+    });
+    ir.outputs.push(IrOutput {
+        name: "q".to_string(),
+        data: Sop::var(q_sig, true),
+        direct_reg: Some(0),
+        oe: Some(Sop::var(en, true)),
+        bidir_feedback_sig: None,
+        open_drain: false,
+        fast_slew: true,
+    });
+    apply_pin_constraints(&mut ir, "clk = 43\nq = MC 1\n").unwrap();
+    let db = ChipDb::get(DeviceFamily::Atf1502As).unwrap();
+    let res = compile_design(DeviceFamily::Atf1502As, "PLCC44", ir, &FitterOptions::default())
+        .expect("split direct_reg output constrained via MC=1 must compile and verify");
+    assert_eq!(db.pad_to_macrocell(&res.fit.output_pads["q"]), Some(0));
+    assert_ne!(res.fit.register_mcs[&0], 0);
+
+    // 2. Two distinct outputs constrained to the same macrocell must still conflict under Keep.
+    let mut dup_ir = CpldIr::new("dup_mc_conflict");
+    let x = dup_ir.intern_signal("x", SignalKind::InputPad).unwrap();
+    dup_ir.inputs.push(("x".to_string(), x));
+    for name in ["a", "b"] {
+        dup_ir.outputs.push(IrOutput {
+            name: name.to_string(),
+            data: Sop::var(x, true),
+            direct_reg: None,
+            oe: None,
+            bidir_feedback_sig: None,
+            open_drain: false,
+            fast_slew: true,
+        });
+    }
+    apply_pin_constraints(&mut dup_ir, "a = MC 1\nb = MC 1\n").unwrap();
+    assert!(compile_design(DeviceFamily::Atf1502As, "PLCC44", dup_ir, &FitterOptions::default()).is_err());
+
+    // 3. Unrecognized trailing .pin attributes are rejected.
+    let mut attr_ir = CpldIr::new("bad_attr");
+    let y = attr_ir.intern_signal("y", SignalKind::InputPad).unwrap();
+    attr_ir.inputs.push(("y".to_string(), y));
+    for bad_line in ["y = 4 OPENDRAIN\n", "y = 4 SLW\n"] {
+        assert!(
+            apply_pin_constraints(&mut attr_ir, bad_line).is_err(),
+            "expected error for invalid .pin attribute line: {bad_line:?}"
+        );
+    }
+}
+
 

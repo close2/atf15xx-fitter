@@ -787,10 +787,10 @@ pub fn optimize_ir_with_init(
                     StorageKind::Dff | StorageKind::Latch => {
                         let q = Sop::var(reg.signal, true);
                         let nce = try_complement_sop(ce_s)?;
-                        minimize_sop(&or_sop(
+                        minimize_sop(&try_or_sop(
                             &try_and_sop(ce_s, d_sop)?,
                             &try_and_sop(&nce, &q)?,
-                        ))
+                        )?)
                     }
                 };
                 (folded, false)
@@ -1668,10 +1668,10 @@ pub fn flatten_critical_paths_for_speed_with_init(
                         StorageKind::Dff | StorageKind::Latch => {
                             let q = Sop::var(reg.signal, true);
                             let nce = try_complement_sop(ce_s)?;
-                            minimize_sop(&or_sop(
+                            minimize_sop(&try_or_sop(
                                 &try_and_sop(ce_s, d_sop)?,
                                 &try_and_sop(&nce, &q)?,
-                            ))
+                            )?)
                         }
                     };
                     (folded, false)

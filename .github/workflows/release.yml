@@ -240,10 +240,10 @@ jobs:
           test "$(dpkg-deb --field "pkgs/atf15xx-fitter_${VERSION}_arm64.deb" Architecture)" = "arm64"
 
           # Debian .deb install & execute
-          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" debian:stable-slim sh -eu -c '
-            dpkg -i "/pkgs/atf15xx-fitter_'"${VERSION}"'_amd64.deb"
+          docker run --rm -e VERSION -e expected="$expected" -v "${PWD}/pkgs:/pkgs:ro" debian:stable-slim sh -eu -c '
+            dpkg -i "/pkgs/atf15xx-fitter_${VERSION}_amd64.deb"
             out="$(/usr/bin/atf15xx-fitter --version)"
-            test "$out" = "'"${expected}"'"
+            test "$out" = "$expected"
             test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
             test -f /usr/share/atf15xx-fitter/yosys/synth_atf15xx.ys
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE
@@ -251,20 +251,20 @@ jobs:
           '
 
           # Fedora .rpm install & execute (RPM 6.0+ requires --nosignature for unsigned local RPMs)
-          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" fedora:latest sh -eu -c '
-            rpm -ivh --nosignature "/pkgs/atf15xx-fitter-'"${VERSION}"'-1.x86_64.rpm"
+          docker run --rm -e VERSION -e expected="$expected" -v "${PWD}/pkgs:/pkgs:ro" fedora:latest sh -eu -c '
+            rpm -ivh --nosignature "/pkgs/atf15xx-fitter-${VERSION}-1.x86_64.rpm"
             out="$(/usr/bin/atf15xx-fitter --version)"
-            test "$out" = "'"${expected}"'"
+            test "$out" = "$expected"
             test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
           '
 
           # Alpine .apk install & execute
-          docker run --rm -v "${PWD}/pkgs:/pkgs:ro" alpine:latest sh -eu -c '
-            apk add --allow-untrusted "/pkgs/atf15xx-fitter_'"${VERSION}"'_x86_64.apk"
+          docker run --rm -e VERSION -e expected="$expected" -v "${PWD}/pkgs:/pkgs:ro" alpine:latest sh -eu -c '
+            apk add --allow-untrusted "/pkgs/atf15xx-fitter_${VERSION}_x86_64.apk"
             out="$(/usr/bin/atf15xx-fitter --version)"
-            test "$out" = "'"${expected}"'"
+            test "$out" = "$expected"
             test -f /usr/share/atf15xx-fitter/synth_atf15xx.ys
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE
             test -f /usr/share/licenses/atf15xx-fitter/LICENSE.prjbureau
@@ -308,7 +308,8 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    if: (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_CRATES_IO == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates == true)
+    needs: [publish]
+    if: "!cancelled() && ((startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success' && vars.ENABLE_CRATES_IO == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates == true))"
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -445,6 +446,11 @@ jobs:
           from pathlib import Path
 
           version, src_sha, sums_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"Invalid version format: {version!r}")
+          if not re.fullmatch(r"[0-9a-f]{64}", src_sha):
+              raise SystemExit(f"Invalid source SHA-256 digest: {src_sha!r}")
+
           sums = {}
           for line in sums_path.read_text().splitlines():
               parts = line.strip().split()
@@ -455,9 +461,12 @@ jobs:
           arm_name = f"atf15xx-fitter-{version}-aarch64-unknown-linux-musl.tar.gz"
           if x64_name not in sums or arm_name not in sums:
               raise SystemExit(f"Missing musl archive checksums in SHA256SUMS.txt: {sorted(sums)}")
+          for name in (x64_name, arm_name):
+              if not re.fullmatch(r"[0-9a-f]{64}", sums[name]):
+                  raise SystemExit(f"Invalid SHA-256 digest for {name}: {sums[name]!r}")
 
           def sub_one(text: str, pattern: str, repl: str, path: Path) -> str:
-              new_text, count = re.subn(pattern, repl, text, flags=re.MULTILINE)
+              new_text, count = re.subn(pattern, lambda _: repl, text, flags=re.MULTILINE)
               if count != 1:
                   raise SystemExit(f"Expected 1 match for {pattern!r} in {path}, got {count}")
               return new_text
@@ -484,7 +493,16 @@ jobs:
           AUR_PACKAGES: ${{ vars.AUR_PACKAGES || 'atf15xx-fitter-bin atf15xx-fitter' }}
         run: |
           set -euo pipefail
-          for pkg in $AUR_PACKAGES; do
+          read -r -a aur_pkgs <<< "$AUR_PACKAGES"
+          if [[ ${#aur_pkgs[@]} -eq 0 ]]; then
+            echo "AUR_PACKAGES must not be empty" >&2
+            exit 1
+          fi
+          for pkg in "${aur_pkgs[@]}"; do
+            if [[ ! "$pkg" =~ ^(atf15xx-fitter|atf15xx-fitter-bin)$ ]]; then
+              echo "Disallowed AUR package name: '${pkg}'" >&2
+              exit 1
+            fi
             docker run --rm -v "${PWD}/packaging/aur/${pkg}:/pkg:ro" archlinux:latest sh -eu -c '
               useradd -m builder
               cp /pkg/PKGBUILD /home/builder/PKGBUILD
@@ -532,7 +550,16 @@ jobs:
           git config --global user.name "$AUR_GIT_NAME"
           git config --global user.email "$AUR_GIT_EMAIL"
 
-          for pkg in $AUR_PACKAGES; do
+          read -r -a aur_pkgs <<< "$AUR_PACKAGES"
+          if [[ ${#aur_pkgs[@]} -eq 0 ]]; then
+            echo "AUR_PACKAGES must not be empty" >&2
+            exit 1
+          fi
+          for pkg in "${aur_pkgs[@]}"; do
+            if [[ ! "$pkg" =~ ^(atf15xx-fitter|atf15xx-fitter-bin)$ ]]; then
+              echo "Disallowed AUR package name: '${pkg}'" >&2
+              exit 1
+            fi
             work="/tmp/aur-${pkg}"
             rm -rf "$work"
             git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$work"

@@ -725,6 +725,13 @@ pub fn parse_yosys_json(input: &str, top_override: Option<&str>) -> Result<CpldI
                             "$sop cell '{cname}' TABLE size exceeds limit ({MAX_SOP_TABLE_LEN})"
                         ));
                     }
+                    if table_str.len() != needed_bits
+                        || !table_str.bytes().all(|b| b == b'0' || b == b'1')
+                    {
+                        return Err(format!(
+                            "$sop cell '{cname}' TABLE must be a {needed_bits}-bit binary string of '0'/'1'"
+                        ));
+                    }
                     let a_bits = cell
                         .connections
                         .get("A")

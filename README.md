@@ -71,7 +71,7 @@ flowchart LR
     FE --> OPT["opt (ESPRESSO, D/T, XOR, 40-UIM factoring)"]
     OPT --> PACK["pack (Logic Doubling, Foldback, Cascades)"]
     PACK --> PNR["pnr (SA Placer + 40-bit UIM Matcher)"]
-    PNR --> STA["timing (STA -7/-10/-15)"]
+    PNR --> STA["timing (STA -7/-10/-15/-20/-25)"]
     PNR --> VER["verify (.jed Decode + Equiv Check)"]
     VER --> OUT[".jed / .svf / .fit"]
     STA --> OUT
@@ -84,7 +84,7 @@ flowchart LR
 | [`src/opt/`](src/opt/) | Bit-parallel ESPRESSO-style SOP minimizer (`EXPAND`, `IRREDUNDANT`, unate-recursive Shannon tautology/complementation), 4-way `D`/`~D`/`T`/`~T` register synthesis, `PT2`-XOR bi-decomposition, CSE, fixed-point `ΔMC <= 0` collapsing, dead `CombNode` ID reuse, wide `D -> T` pre-conversion, order-independent wide-AND prefix reuse, wide-SOP partitioning, polarity-aware half-block cascade cube-count capping, and `flatten_critical_paths_for_speed` for `-O speed`. |
 | [`src/pack/`](src/pack/) | Dual-resource Logic Doubling (`IO.A = xt`, `FF.D = PT2`, `MC.FB = ffq`), `fb_mux = comb` output feedback sharing, shared Foldback NAND compression simulator (with speed-mode cascade-over-foldback promotion), scarcity-aware `plan_neighbor_foldbacks` planner, cascade chain sizing, and global clock/clear/OE eligibility tracking. |
 | [`src/pnr/`](src/pnr/) | Foldback-aware locked-pin cascade overflow legalization, unbonded-first / JTAG-buried-first contiguous half-block bin packing, adaptive scarcity placement retry loop with per-block `PT1` donor supply/demand tracking, `<200 ns` 40-bit bitwise UIM bipartite matcher with Hall-violator conflict diagnostics, 24,000-step multi-reheat Simulated Annealing placer, exact topological `max_comb_levels` calculation, and `GCLK1..3`/`GCLR`/`GOE1..6` promotion. |
-| [`src/timing/`](src/timing/) | Datasheet Static Timing Analysis (`tPD`, `tSU`, `tCO`, estimated `Fmax`) for speed grades `-7`, `-10`, and `-15`, accounting for intermediate feedback routing hops, Foldback NANDs, cascades, and low-power mode penalty. |
+| [`src/timing/`](src/timing/) | Datasheet Static Timing Analysis (`tPD`, `tSU`, `tCO`, `tZX`, `tCLR`, estimated `Fmax`) for speed grades `-7`, `-10`, `-15`, `-20`, and `-25`, accounting for intermediate feedback routing hops, Foldback NANDs, cascades, and reduced-power `tRPA` adders. |
 | [`src/verify/`](src/verify/) | Independent 32-row silicon macrocell truth-table `.jed` decoder and cycle-accurate equivalence verifier executed automatically on every compile (exhaustive up to 12 variables, deterministic PRNG coverage above). |
 | [`src/bitstream/`](src/bitstream/) | JESD3-C `.jed` writer/parser (with fuse and transmission checksums), OpenOCD-ready JTAG `.svf` generator (safe row-512 JTAG-lock ordering and leading-zero hex padding), and `.fit` report formatter. |
 | [`src/chipdb/`](src/chipdb/) | Embedded gzip-compressed fuse databases and default template `.jed` files for `ATF1502AS`, `ATF1504AS`, and `ATF1508AS`. |
@@ -107,15 +107,15 @@ Linux `.deb`, `.rpm`, and `.apk` packages wrap the static `musl` binaries (`amd6
 
 - **Debian / Ubuntu / Raspberry Pi OS (`.deb`):**
   ```bash
-  sudo apt install ./atf15xx-fitter_1.0.1_amd64.deb   # or _arm64.deb
+  sudo apt install ./atf15xx-fitter_1.0.2_amd64.deb   # or _arm64.deb
   ```
 - **Fedora / RHEL / Rocky / AlmaLinux / openSUSE (`.rpm`):**
   ```bash
-  sudo dnf install --nogpgcheck https://github.com/close2/atf15xx-fitter/releases/download/v1.0.1/atf15xx-fitter-1.0.1-1.x86_64.rpm
+  sudo dnf install --nogpgcheck https://github.com/close2/atf15xx-fitter/releases/download/v1.0.2/atf15xx-fitter-1.0.2-1.x86_64.rpm
   ```
 - **Alpine Linux (`.apk`):**
   ```bash
-  sudo apk add --allow-untrusted ./atf15xx-fitter_1.0.1_x86_64.apk   # or _aarch64.apk
+  sudo apk add --allow-untrusted ./atf15xx-fitter_1.0.2_x86_64.apk   # or _aarch64.apk
   ```
 - **Arch Linux ([AUR](https://aur.archlinux.org/packages/atf15xx-fitter-bin)):**
   ```bash
@@ -186,9 +186,10 @@ data[0] = 8
 | `--top <MODULE>` | Top module name for multi-module Yosys JSON |
 | `-ifmt, --format <FMT>` | Input format: `auto`, `json`, `tt2`, `pla` |
 | `-preassign <MODE>` | Pin constraint handling: `keep` (default), `try`, `ignore` |
-| `-tpd, --speed <GRADE>` | Speed grade in ns: `7`, `10` (default), `15` |
-| `-O, --opt <area\|speed>` | Optimization goal: `area` (default) or `speed` (e.g. `alu4_74181`: `49.5 ns` → `33.4 ns` tPD on `-10`, spending 2 spare MCs) |
+| `-tpd, --speed <GRADE>` | Speed grade in ns: `7`, `10`, `15`, `20`, `25` (defaults per variant: `AS=10`, `ASL=25`, `ASV=15`, `ASVL=20`) |
+| `-O, --opt <area\|speed>` | Optimization goal: `area` (default) or `speed` (e.g. `alu4_74181`: `56.6 ns` → `36.4 ns` tPD on `-10`, spending 2 spare MCs) |
 | `--optimize-speed` | Shorthand for `-O speed`: flatten critical paths into single-level SOP + parallel cascades |
+| `--low-power <on\|off>` | Enable macrocell reduced-power mode (adds `tRPA`; default: `off`) |
 | `--jtag <on\|off>` | Reserve JTAG ISP pins (default: `on`) |
 | `--pin-keeper <on\|off>` | Enable bus-keeper termination (default: `off`) |
 | `-str, -strategy <KEY=VAL>` | Legacy strategy options (`JTAG`, `pin_keep`, `mc_power`, `open_drain`, `output_fast`, `security`, `ues`, `pinfile`, …) |

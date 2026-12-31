@@ -1,6 +1,6 @@
 [package]
 name = "atf15xx-fitter"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "Apache-2.0 AND 0BSD"
 description = "Open-source place-and-route fitter for Microchip/Atmel ATF15xx CPLDs"

@@ -140,6 +140,11 @@ pub fn apply_pin_constraints(ir: &mut CpldIr, content: &str) -> Result<(), Strin
                     ));
                 }
                 ir.mc_constraints.insert(sig_name.to_string(), mc_num);
+            } else {
+                return Err(format!(
+                    "line {}: unrecognized pin constraint attribute '{attr}'",
+                    lineno + 1
+                ));
             }
             aidx += 1;
         }

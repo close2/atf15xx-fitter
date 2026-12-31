@@ -182,11 +182,12 @@ pub fn parse_jed(input: &str) -> Result<JedecFile, String> {
             notes.push(n_body.trim().to_string());
         } else if let Some(c_body) = raw_field.strip_prefix('C') {
             let hex = c_body.trim();
-            if hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                let parsed = u16::from_str_radix(hex, 16)
-                    .map_err(|_| format!("invalid C checksum: {raw_field}"))?;
-                fuse_checksum = Some(parsed);
+            if hex.len() != 4 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("invalid C checksum: {raw_field}"));
             }
+            let parsed = u16::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid C checksum: {raw_field}"))?;
+            fuse_checksum = Some(parsed);
         }
     }
 
@@ -204,13 +205,25 @@ pub fn parse_jed(input: &str) -> Result<JedecFile, String> {
     }
 
     let mut transmission_checksum = None;
-    if let (Some(stx), Some(etx)) = (start_idx, etx_pos) {
-        let after_bytes = input[etx + 1..].trim_start().as_bytes();
-        if after_bytes.len() >= 4 && after_bytes[..4].iter().all(|b| b.is_ascii_hexdigit()) {
-            let hex = std::str::from_utf8(&after_bytes[..4]).unwrap();
-            let tx_val = u16::from_str_radix(hex, 16).unwrap_or(0);
+    if let Some(etx) = etx_pos {
+        let trailer = input[etx + 1..].trim();
+        if !trailer.is_empty() {
+            let trailer_bytes = trailer.as_bytes();
+            if trailer_bytes.len() != 4 || !trailer_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "invalid JEDEC ETX transmission checksum: '{trailer}'"
+                ));
+            }
+            let tx_val = u16::from_str_radix(trailer, 16).map_err(|_| {
+                format!("invalid JEDEC ETX transmission checksum: '{trailer}'")
+            })?;
             transmission_checksum = Some(tx_val);
             if tx_val != 0 {
+                let Some(stx) = start_idx else {
+                    return Err(
+                        "JEDEC non-zero ETX transmission checksum requires STX (0x02)".to_string(),
+                    );
+                };
                 let computed_tx: u16 = bytes[stx..=etx]
                     .iter()
                     .fold(0u16, |acc, &b| acc.wrapping_add(b as u16));

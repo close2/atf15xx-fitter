@@ -18,6 +18,7 @@ pub struct SpeedParams {
     pub t_cop: f64,
     pub t_acop: f64,
     pub f_cnt_mhz: f64,
+    pub f_acnt_mhz: f64,
     pub t_ch_cl: f64,
     pub t_ach: f64,
     pub t_acl: f64,
@@ -34,6 +35,7 @@ pub struct SpeedParams {
     pub t_sexp: f64,
     pub t_pexp: f64,
     pub t_zx1: f64,
+    pub t_zx3: f64,
     pub t_pre_clr: f64,
     pub t_slow_slew_add: f64,
     pub t_rpa: f64,
@@ -51,6 +53,7 @@ impl SpeedParams {
                 t_cop: 4.5,
                 t_acop: 7.5,
                 f_cnt_mhz: 125.0,
+                f_acnt_mhz: 125.0,
                 t_ch_cl: 6.0,
                 t_ach: 3.0,
                 t_acl: 3.0,
@@ -67,6 +70,7 @@ impl SpeedParams {
                 t_sexp: 4.0,
                 t_pexp: 0.8,
                 t_zx1: 4.0,
+                t_zx3: 9.0,
                 t_pre_clr: 2.0,
                 t_slow_slew_add: 3.0,
                 t_rpa: 10.0,
@@ -80,6 +84,7 @@ impl SpeedParams {
                 t_cop: 5.0,
                 t_acop: 10.0,
                 f_cnt_mhz: 100.0,
+                f_acnt_mhz: 100.0,
                 t_ch_cl: 8.0,
                 t_ach: 4.0,
                 t_acl: 4.0,
@@ -96,6 +101,7 @@ impl SpeedParams {
                 t_sexp: 5.0,
                 t_pexp: 0.8,
                 t_zx1: 5.0,
+                t_zx3: 9.0,
                 t_pre_clr: 3.0,
                 t_slow_slew_add: if family == DeviceFamily::Atf1508As {
                     3.0
@@ -113,6 +119,7 @@ impl SpeedParams {
                 t_cop: 9.0,
                 t_acop: 15.0,
                 f_cnt_mhz: 76.9,
+                f_acnt_mhz: 76.9,
                 t_ch_cl: 10.0,
                 t_ach: 6.0,
                 t_acl: 6.0,
@@ -129,6 +136,7 @@ impl SpeedParams {
                 t_sexp: 8.0,
                 t_pexp: 1.0,
                 t_zx1: 7.0,
+                t_zx3: 10.0,
                 t_pre_clr: 4.0,
                 t_slow_slew_add: 2.0,
                 t_rpa: 10.0,
@@ -142,6 +150,7 @@ impl SpeedParams {
                 t_cop: 12.0,
                 t_acop: 18.5,
                 f_cnt_mhz: 66.0,
+                f_acnt_mhz: 58.8,
                 t_ch_cl: 12.0,
                 t_ach: 8.0,
                 t_acl: 8.0,
@@ -158,6 +167,7 @@ impl SpeedParams {
                 t_sexp: 10.0,
                 t_pexp: 1.0,
                 t_zx1: 9.0,
+                t_zx3: 11.0,
                 t_pre_clr: 5.0,
                 t_slow_slew_add: 2.0,
                 t_rpa: 13.0,
@@ -175,6 +185,7 @@ impl SpeedParams {
                 t_cop: 13.0,
                 t_acop: 25.0,
                 f_cnt_mhz: 50.0,
+                f_acnt_mhz: 50.0,
                 t_ch_cl: 14.0,
                 t_ach: 10.0,
                 t_acl: 10.0,
@@ -195,6 +206,7 @@ impl SpeedParams {
                     1.2
                 },
                 t_zx1: 10.0,
+                t_zx3: 12.0,
                 t_pre_clr: 6.0,
                 t_slow_slew_add: if family == DeviceFamily::Atf1508As {
                     6.0
@@ -251,7 +263,12 @@ pub fn analyze_timing(
     };
 
     let max_tzx_ns = if fit.uses_pterm_oe {
-        Some(p.t_zx1 + lp + slew_add)
+        let t_zx_buf = if fit.any_slow_slew_output {
+            p.t_zx3
+        } else {
+            p.t_zx1
+        };
+        Some(p.t_in + p.t_uim + p.t_lac + lp + t_zx_buf)
     } else {
         None
     };
@@ -289,7 +306,11 @@ pub fn analyze_timing(
             p.t_cop + slew_add
         };
 
-        let base_cnt_ns = 1000.0 / p.f_cnt_mhz;
+        let base_cnt_ns = if fit.uses_array_clock {
+            1000.0 / p.f_acnt_mhz
+        } else {
+            1000.0 / p.f_cnt_mhz
+        };
         let period_datapath = (base_cnt_ns + lp) + extra_hops * hop_delay + cas_delay + flb_delay;
         let min_pulse_period = if fit.uses_array_clock {
             (p.t_ach + lp) + (p.t_acl + lp)

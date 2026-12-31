@@ -33,10 +33,6 @@ fn split_ob_label(raw: &str) -> (String, OutputRole, bool) {
 
     if let Some((base, ext_raw)) = label.rsplit_once('.') {
         let ext = ext_raw.to_ascii_uppercase();
-        let clean_base = base.strip_suffix('-').unwrap_or(base);
-        if clean_base.len() != base.len() {
-            inverted = !inverted;
-        }
         let role = match ext.as_str() {
             "D" | "REG" => OutputRole::RegD,
             "T" => OutputRole::RegT,
@@ -53,6 +49,10 @@ fn split_ob_label(raw: &str) -> (String, OutputRole, bool) {
             "CMB" => OutputRole::Comb,
             _ => return (label.to_string(), OutputRole::Comb, inverted),
         };
+        let clean_base = base.strip_suffix('-').unwrap_or(base);
+        if clean_base.len() != base.len() {
+            inverted = !inverted;
+        }
         (clean_base.to_string(), role, inverted)
     } else {
         (label.to_string(), OutputRole::Comb, inverted)
@@ -267,6 +267,11 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             (base, role, inv)
         })
         .collect();
+    for (idx, (base, _, _)) in parsed_obs.iter().enumerate() {
+        if base.is_empty() {
+            return Err(format!("empty output signal name in .ob label '{}'", ob[idx]));
+        }
+    }
 
     // Identify registers vs combinational targets vs tri-stated outputs
     let mut reg_kinds: BTreeMap<String, StorageKind> = BTreeMap::new();
@@ -317,6 +322,9 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             .or_else(|| raw_in.strip_suffix(".FB"))
             .or_else(|| raw_in.strip_suffix(".fb"))
         {
+            if base.is_empty() {
+                return Err(format!("empty signal name in .ilb label '{raw_in}'"));
+            }
             let kind = if reg_kinds.contains_key(base) {
                 SignalKind::Register
             } else {
@@ -330,6 +338,9 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             .or_else(|| raw_in.strip_suffix(".IO"))
             .or_else(|| raw_in.strip_suffix(".io"))
         {
+            if base.is_empty() {
+                return Err(format!("empty signal name in .ilb label '{raw_in}'"));
+            }
             deferred_bidir.push((col, base.to_string()));
         } else if reg_kinds.contains_key(raw_in) {
             let id = ir.intern_signal(raw_in, SignalKind::Register)?;
@@ -545,12 +556,12 @@ pub fn parse_pla_tt2(input: &str, default_name: &str) -> Result<CpldIr, String> 
             let sig_id = ir.intern_signal(&name, SignalKind::Register)?;
             let reg_idx = ir.registers.len();
             let clk_sop = bundle.clk.unwrap_or_else(|| {
-                // Default to global clock input named "clk"/"CLK" if present
-                if let Some(&clk_id) = ir
-                    .signal_by_name
-                    .get("clk")
-                    .or_else(|| ir.signal_by_name.get("CLK"))
-                {
+                // Default to global clock primary input named "clk"/"CLK" if present
+                let default_clk = ["clk", "CLK"].into_iter().find_map(|cname| {
+                    let &id = ir.signal_by_name.get(cname)?;
+                    (ir.signals[id].kind == SignalKind::InputPad).then_some(id)
+                });
+                if let Some(clk_id) = default_clk {
                     Sop::var(clk_id, true)
                 } else {
                     Sop::zero()
